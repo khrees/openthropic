@@ -41,7 +41,7 @@ describe('POST /v1/responses — Responses API (Codex CLI)', () => {
 
     const response = await worker.fetch(request);
     expect(response.status).toBe(200);
-    expect(capturedBody!.model).toBe('mimo-v2.5-free');
+    expect(capturedBody!.model).toBe('glm-5.3-flash-free');
 
     const resJson = await parseResponsesJson(response);
     expect(resJson.object).toBe('response');

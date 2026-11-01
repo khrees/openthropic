@@ -314,4 +314,107 @@ describe("Multi-instance Port Allocation (findAvailablePort & isPortAvailable)",
     const port = await findAvailablePort(18787);
     expect(port).toBeGreaterThanOrEqual(18787);
   });
+
+  it("killActiveProxy resolves cleanly without active proxy", async () => {
+    const { killActiveProxy } = await import("../src/cli/proxy-manager");
+    await expect(killActiveProxy()).resolves.toBeUndefined();
+  });
+});
+
+describe("Codex Profile Management (setupCodexProvider & cleanupCodexProvider)", () => {
+  let tmpCodexDir: string;
+  const originalCodexHome = process.env.CODEX_HOME;
+
+  beforeEach(async () => {
+    const { mkdtempSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    tmpCodexDir = mkdtempSync(join(tmpdir(), "pontis-codex-test-"));
+    process.env.CODEX_HOME = tmpCodexDir;
+  });
+
+  afterEach(async () => {
+    if (originalCodexHome) {
+      process.env.CODEX_HOME = originalCodexHome;
+    } else {
+      delete process.env.CODEX_HOME;
+    }
+    const { rmSync } = await import("node:fs");
+    try {
+      rmSync(tmpCodexDir, { recursive: true, force: true });
+    } catch {}
+  });
+
+  it("removes inline Pontis blocks and profiles table from config.toml", async () => {
+    const { removePontisCodexBlock } = await import("../src/cli/client-launcher");
+    const staleConfig = `
+personality = "pragmatic"
+profile = "pontis"
+
+# --- pontis begin ---
+[model_providers.pontis]
+name = "Pontis Proxy"
+base_url = "http://localhost:8787/v1"
+wire_api = "responses"
+
+[profiles.pontis]
+model_provider = "pontis"
+# --- pontis end ---
+
+[projects."/Users/mac/Desktop/code/pontis"]
+trust_level = "trusted"
+`;
+
+    const cleaned = removePontisCodexBlock(staleConfig);
+    expect(cleaned).not.toContain("profile = \"pontis\"");
+    expect(cleaned).not.toContain("[profiles.pontis]");
+    expect(cleaned).not.toContain("[model_providers.pontis]");
+    expect(cleaned).not.toContain("# --- pontis begin ---");
+    expect(cleaned).toContain("personality = \"pragmatic\"");
+    expect(cleaned).toContain("[projects.\"/Users/mac/Desktop/code/pontis\"]");
+  });
+
+  it("creates pontis.config.toml and scrubs inline profile table from config.toml", async () => {
+    const { setupCodexProvider } = await import("../src/cli/client-launcher");
+    const { writeFileSync, readFileSync, existsSync } = await import("node:fs");
+    const { join } = await import("node:path");
+
+    const configPath = join(tmpCodexDir, "config.toml");
+    const profilePath = join(tmpCodexDir, "pontis.config.toml");
+
+    // Write a config.toml that contains inline [profiles.pontis]
+    writeFileSync(configPath, `
+personality = "pragmatic"
+[profiles.pontis]
+model_provider = "pontis"
+`);
+
+    setupCodexProvider("http://localhost:8787", "gemma4:31b-cloud");
+
+    expect(existsSync(profilePath)).toBe(true);
+    const profileContent = readFileSync(profilePath, "utf-8");
+    expect(profileContent).toContain('model_provider = "pontis"');
+    expect(profileContent).toContain('model = "gemma4:31b-cloud"');
+    expect(profileContent).toContain('base_url = "http://localhost:8787/v1"');
+    expect(profileContent).toContain('wire_api = "responses"');
+
+    // Verify config.toml was scrubbed of inline [profiles.pontis]
+    const updatedConfig = readFileSync(configPath, "utf-8");
+    expect(updatedConfig).not.toContain("[profiles.pontis]");
+    expect(updatedConfig).toContain('personality = "pragmatic"');
+  });
+
+  it("cleans up pontis.config.toml on cleanupCodexProvider", async () => {
+    const { setupCodexProvider, cleanupCodexProvider } = await import("../src/cli/client-launcher");
+    const { existsSync } = await import("node:fs");
+    const { join } = await import("node:path");
+
+    const profilePath = join(tmpCodexDir, "pontis.config.toml");
+
+    setupCodexProvider("http://localhost:8787", "gemma4:31b-cloud");
+    expect(existsSync(profilePath)).toBe(true);
+
+    cleanupCodexProvider();
+    expect(existsSync(profilePath)).toBe(false);
+  });
 });

@@ -12,8 +12,11 @@ import {
   buildCodexModelEntry,
   KNOWN_MODEL_METADATA,
 } from "../model-metadata";
+import { OPENCODE_INFERENCE_BASE } from "../config";
 import { errorToResponse } from "../errors";
 import { getProvider } from "../env";
+import { registerFreeOpenCodeModel, isFreeOpenCodeModel } from "../opencode-models";
+import { saveCatalogSnapshot } from "../model-defaults";
 
 /**
  * Returns true for models that should be filtered OUT.
@@ -95,6 +98,29 @@ async function fetchAnthropicModelIds(
   }
 }
 
+/**
+ * Fetch OpenCode model IDs from all known catalog endpoints
+ * (`/inference/v1/models` canonical, `/zen/v1/models` fallback). Never throws.
+ */
+async function fetchOpencodeModelIds(key: string | null): Promise<string[]> {
+  const endpoints = [
+    `${OPENCODE_INFERENCE_BASE}/v1/models`,
+    `${ZEN_UPSTREAM}/models`,
+  ];
+  const seen = new Set<string>();
+  for (const url of endpoints) {
+    const ids = await fetchOpenAIModelIds(url, key);
+    for (const id of ids) {
+      if (!seen.has(id)) seen.add(id);
+      // Teach the routing layer about free SKUs it may not know statically.
+      if (isFreeOpenCodeModel(id)) {
+        registerFreeOpenCodeModel(id);
+      }
+    }
+  }
+  return [...seen];
+}
+
 export async function handleModelsRequest(
   request: Request,
   route: RouteConfig,
@@ -128,8 +154,8 @@ export async function handleModelsRequest(
         modelEntries.push(buildCodexModelEntry(id));
       }
 
-      // 1. Models from the opencode ZEN endpoint (always attempted)
-      const opencodeIds = await fetchOpenAIModelIds(`${ZEN_UPSTREAM}/models`, key);
+      // 1. Models from opencode (canonical /inference list + zen fallback)
+      const opencodeIds = await fetchOpencodeModelIds(key);
       for (const id of opencodeIds) addModel(id);
 
       // 2. Models from the configured upstream (may differ from opencode)
@@ -176,14 +202,16 @@ export async function handleModelsRequest(
     }
 
     // ── Fetch opencode model IDs — used by both Anthropic and OpenAI clients ──
-    // ZEN_UPSTREAM is always our canonical model source regardless of which
-    // client/format is configured.
-    let modelIds = await fetchOpenAIModelIds(`${ZEN_UPSTREAM}/models`, key);
+    // Canonical /inference list first (current docs), zen endpoint as fallback.
+    let modelIds = await fetchOpencodeModelIds(key);
 
     // If opencode returned nothing (e.g. auth issue), fall back to KNOWN_MODEL_METADATA
     if (modelIds.length === 0) {
       modelIds = Object.keys(KNOWN_MODEL_METADATA);
     }
+
+    // Any successful live discovery refreshes the learned-default snapshot.
+    saveCatalogSnapshot("opencode", modelIds, modelIds.filter((id) => isFreeOpenCodeModel(id)));
 
     // Ensure the default model is always included
     const defaultModel = getDefaultFreeModel();

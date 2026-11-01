@@ -54,7 +54,7 @@ describe("Google Provider", () => {
     });
 
     it("should return default model for Google provider", () => {
-      expect(getDefaultModelForProvider("google")).toBe("gemini-2.5-flash");
+      expect(getDefaultModelForProvider("google")).toBe("gemini-3.8-flash");
     });
 
     it("should return human-friendly display name", () => {
@@ -76,7 +76,7 @@ describe("Google Provider", () => {
         hasGoogleKey: true,
       });
       expect(resolved.provider).toBe("google");
-      expect(resolved.model).toBe("gemini-2.5-flash");
+      expect(resolved.model).toBe("gemini-3.8-flash");
     });
   });
 

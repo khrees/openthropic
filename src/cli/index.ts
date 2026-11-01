@@ -23,7 +23,7 @@ import {
   section,
   badge,
   kv,
-  jsonMode,
+  isJsonMode,
   outputJson,
   outputJsonError,
   t,
@@ -58,6 +58,7 @@ import {
   cmdClientsList,
   cmdClientsDefault,
   cmdClientsInteractive,
+  reportInstallError,
   getAllClientsInfo,
 } from "./install-engine";
 import {
@@ -71,6 +72,7 @@ import {
   getPreferences,
   savePreferences,
   resetPreferences,
+  getLastUsed,
 } from "./preferences";
 
 const program = new Command();
@@ -179,6 +181,27 @@ addPontisOptions(
   });
 });
 
+program
+  .command("up")
+  .description("Zero-prompt launch: proxy + last used client with its saved provider and model")
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .action(() => {
+    const last = getLastUsed();
+    if (!last?.client || !last?.provider || !last?.model) {
+      badge("warning", "No previous session saved — starting setup.");
+      runInteractiveWizard({}).catch((e) => {
+        console.error(`\n  ${t.error(SYM.cross)}  ${e.message}\n`);
+        process.exit(1);
+      });
+      return;
+    }
+    runWithConfig(last.client, { provider: last.provider, model: last.model }, []).catch((e) => {
+      console.error(`\n  ${t.error(SYM.cross)}  ${e.message}\n`);
+      process.exit(1);
+    });
+  });
+
 const authCmd = program
   .command("auth")
   .description("Manage provider API keys and credentials")
@@ -259,27 +282,33 @@ clientsCmd
   .command("install [clients...]")
   .description("Install coding agent CLI tools")
   .action(async (clients) => {
-    if (clients.length === 0) {
-      await cmdClientsInteractive();
-    } else {
-      const names: ClientName[] = clients.includes("all")
-        ? ALL_CLIENTS
-        : (clients.map((c: string) => normalizeClientName(c) || (c as ClientName)));
-      let hasUnknown = false;
-      for (const name of names) {
-        if (!CLIENTS[name]) {
-          const suggestion = closestClientName(name);
-          badge("error", `Unknown client: ${name}${suggestion ? ` — did you mean "${suggestion}"?` : ""}`);
-          hasUnknown = true;
-          continue;
+    try {
+      if (clients.length === 0) {
+        await cmdClientsInteractive();
+      } else {
+        const names: ClientName[] = clients.includes("all")
+          ? ALL_CLIENTS
+          : (clients.map((c: string) => normalizeClientName(c) || (c as ClientName)));
+        let hasUnknown = false;
+        for (const name of names) {
+          if (!CLIENTS[name]) {
+            const suggestion = closestClientName(name);
+            badge("error", `Unknown client: ${name}${suggestion ? ` — did you mean "${suggestion}"?` : ""}`);
+            hasUnknown = true;
+            continue;
+          }
+          if (isInstalled(name)) {
+            badge("muted", `${CLIENTS[name]?.name || name} is already installed`);
+            continue;
+          }
+          await installClient(name, { interactive: false });
         }
-        if (isInstalled(name)) {
-          badge("muted", `${CLIENTS[name]?.name || name} is already installed`);
-          continue;
-        }
-        await installClient(name, { interactive: false });
+        if (hasUnknown) process.exit(1);
       }
-      if (hasUnknown) process.exit(1);
+    } catch (e) {
+      // commander's parse() is sync — async rejections here are otherwise unhandled.
+      reportInstallError(e);
+      process.exit(1);
     }
   });
 
@@ -312,7 +341,7 @@ program
         const status = checkAll();
         const missing = names.filter((n) => !status[n as ClientName]);
         if (missing.length > 0) {
-          if (opts.json || jsonMode) {
+          if (opts.json || isJsonMode()) {
             outputJsonError("missing_clients", `Missing: ${missing.join(", ")}`);
           }
           for (const name of missing) {
@@ -320,7 +349,7 @@ program
           }
           process.exit(1);
         }
-        if (opts.json || jsonMode) {
+        if (opts.json || isJsonMode()) {
           outputJson({ ok: true, clients: names });
         }
         badge("success", "All specified clients are installed");
@@ -347,7 +376,7 @@ program
           await installClient(name, { interactive: false });
         }
         if (hasUnknown) process.exit(1);
-        if (opts.json || jsonMode) {
+        if (opts.json || isJsonMode()) {
           const status = checkAll();
           outputJson({ clients: names.map((n) => ({ name: n, installed: status[n] })) });
         }
@@ -355,7 +384,7 @@ program
         await cmdClientsInteractive();
       }
     } catch (e: any) {
-      if (jsonMode) outputJsonError("install_failed", e.message || String(e));
+      if (isJsonMode()) outputJsonError("install_failed", e.message || String(e));
       console.error(`\n  ${t.error(SYM.cross)}  ${e.message}\n`);
       process.exit(1);
     }
@@ -457,11 +486,11 @@ program
           const apiKey = opts.apiKey || process.env.GOOGLE_API_KEY || process.env.GEMINI_API_KEY || getGoogleAuthToken() || "";
           if (!apiKey) {
             const msg = "No Google credentials found. Run: pontis auth set google";
-            if (jsonMode) outputJsonError("missing_api_key", msg);
+            if (isJsonMode()) outputJsonError("missing_api_key", msg);
             badge("error", msg);
             process.exit(1);
           }
-          const spin = jsonMode ? null : createSpinner("Fetching models from Google AI...");
+          const spin = isJsonMode() ? null : createSpinner("Fetching models from Google AI...");
           const models = await fetchGoogleModels(apiKey);
           if (spin) {
             spin.stop(
@@ -470,7 +499,7 @@ program
                 : { type: "warning", text: "No models returned from Google" },
             );
           }
-          if (jsonMode) {
+          if (isJsonMode()) {
             outputJson({
               provider: "google",
               models: models.map((id) => ({ id })),
@@ -493,11 +522,11 @@ program
           if (!apiToken || !accountId) {
             const msg =
               "Cloudflare API Token and Account ID are required. Run: pontis auth set cloudflare";
-            if (jsonMode) outputJsonError("missing_cloudflare_config", msg);
+            if (isJsonMode()) outputJsonError("missing_cloudflare_config", msg);
             badge("error", msg);
             process.exit(1);
           }
-          const spin = jsonMode
+          const spin = isJsonMode()
             ? null
             : createSpinner("Fetching models from Cloudflare...");
           const rawModels = await fetchCloudflareModels(accountId, apiToken);
@@ -514,7 +543,7 @@ program
                 : { type: "warning", text: "No models returned from Cloudflare API — showing known catalog" },
             );
           }
-          if (jsonMode) {
+          if (isJsonMode()) {
             outputJson({
               provider: "cloudflare",
               groups: {
@@ -557,7 +586,7 @@ program
         case "opencode": {
           const apiKey = getOpenCodeApiKey() || "";
           if (!apiKey) {
-            if (jsonMode)
+            if (isJsonMode())
               outputJsonError(
                 "missing_api_key",
                 "No OpenCode API key found. Set OPENCODE_API_KEY or run: pontis auth set opencode",
@@ -568,7 +597,7 @@ program
             );
             process.exit(1);
           }
-          const spin = jsonMode
+          const spin = isJsonMode()
             ? null
             : createSpinner("Fetching live available models from OpenCode...");
           const groups = await fetchOpenCodeModelsGrouped(apiKey);
@@ -579,7 +608,7 @@ program
                 ? { type: "success", text: `${total} OpenCode models available (Inference API)` }
                 : { type: "warning", text: "No models found" },
             );
-          if (jsonMode) {
+          if (isJsonMode()) {
             outputJson({
               provider: "opencode",
               free: groups.free.map((id) => ({ id, free: true })),
@@ -619,7 +648,7 @@ program
           }
           const apiKey =
             process.env.LOCAL_API_KEY || process.env.OPENAI_API_KEY || "";
-          const spin = jsonMode
+          const spin = isJsonMode()
             ? null
             : createSpinner(`Scanning models at ${upstreamUrl}...`);
           const rawModels = await fetchLocalModels(upstreamUrl, apiKey);
@@ -641,7 +670,7 @@ program
                     }
                   : { type: "warning", text: "No models returned from upstream — showing known Ollama catalog" },
             );
-          if (jsonMode) {
+          if (isJsonMode()) {
             outputJson({
               provider: "local",
               upstream: upstreamUrl,
@@ -681,7 +710,7 @@ program
         }
       }
     } catch (e: any) {
-      if (jsonMode) outputJsonError("fetch_failed", e.message || String(e));
+      if (isJsonMode()) outputJsonError("fetch_failed", e.message || String(e));
       console.error(`\n  ${t.error(SYM.cross)}  ${e.message}\n`);
       process.exit(1);
     }
@@ -692,15 +721,25 @@ program
   .description("Show current proxy, configuration, authentication, and client status")
   .action(async () => {
     try {
+      // Probe for a pontis-identifying server over the launcher's port range —
+      // moved ports and foreign listeners can no longer fool the report.
       let proxyRunning = false;
-      const proxyPort = PORT;
-
-      try {
-        const res = await fetch(PROXY_URL + "/", {
-          signal: AbortSignal.timeout(2000),
-        });
-        if (res.ok) proxyRunning = true;
-      } catch {}
+      let proxyPort = PORT;
+      let proxyUrl = PROXY_URL;
+      for (let port = 8787; port < 8797; port++) {
+        const url = `http://localhost:${port}`;
+        try {
+          const res = await fetch(url + "/", {
+            signal: AbortSignal.timeout(1200),
+          });
+          if (res.ok && (await res.text()).includes("pontis-proxy")) {
+            proxyRunning = true;
+            proxyPort = port;
+            proxyUrl = url;
+            break;
+          }
+        } catch {}
+      }
 
       const prefs = getPreferences();
       const { provider, model } = resolveActiveProviderAndModel();
@@ -723,24 +762,28 @@ program
       }
       const format = process.env.PONTIS_UPSTREAM_FORMAT || "openai";
       const debug = process.env.PONTIS_DEBUG === "true";
+      const apiKeyRequired = provider !== "local";
       const keyExists =
         provider === "cloudflare"
           ? existsSync(CLOUDFLARE_CONFIG_FILE)
           : provider === "google"
             ? getGoogleAuthToken() !== null
-            : getOpenCodeApiKey() !== null;
+            : provider === "local"
+              ? false
+              : getOpenCodeApiKey() !== null;
 
       const clients = getAllClientsInfo();
 
-      if (jsonMode) {
+      if (isJsonMode()) {
         outputJson({
-          proxy: { running: proxyRunning, port: proxyPort, url: PROXY_URL },
+          proxy: { running: proxyRunning, port: proxyPort, url: proxyUrl },
           provider,
           model,
           upstream,
           format,
           debug,
           apiKeySaved: keyExists,
+          apiKeyRequired: provider !== "local",
           logs: PROXY_LOG,
           preferences: prefs,
           clients: clients.map((c) => ({
@@ -757,7 +800,7 @@ program
       section("Pontis Status");
 
       if (proxyRunning) {
-        badge("success", `Proxy running on ${t.secondary(PROXY_URL)}`);
+        badge("success", `Proxy running on ${t.secondary(proxyUrl)}`);
       } else {
         badge(
           "warning",
@@ -771,7 +814,14 @@ program
       kv("Model", t.primary(model));
       kv("Upstream", t.muted(upstream));
       kv("Format", format);
-      kv("API Key", keyExists ? t.success("saved") : t.warning("not found"));
+      kv(
+        "API Key",
+        !apiKeyRequired
+          ? t.muted("not required (local)")
+          : keyExists
+            ? t.success("saved")
+            : t.warning("not found"),
+      );
       kv("Debug", debug ? t.success("on") : t.muted("off"));
       kv("Logs", t.muted(PROXY_LOG));
 
@@ -791,7 +841,7 @@ program
       badge("muted", "Manage clients: pontis clients");
       badge("muted", "Manage keys:    pontis auth");
     } catch (e: any) {
-      if (jsonMode) outputJsonError("status_failed", e.message || String(e));
+      if (isJsonMode()) outputJsonError("status_failed", e.message || String(e));
       console.error(`\n  ${t.error(SYM.cross)}  ${e.message}\n`);
       process.exit(1);
     }
@@ -815,6 +865,7 @@ program.action(() => {
   });
 });
 
+// Flags that take a value (the next argv element is NOT part of the child args).
 const KNOWN_PONTIS_FLAGS = new Set([
   "-m",
   "--model",
@@ -826,10 +877,9 @@ const KNOWN_PONTIS_FLAGS = new Set([
   "--upstream",
   "-f",
   "--format",
-  "--json",
-  "--install",
-  "--no-install",
 ]);
+// Boolean flags — they must not swallow the next argv element.
+const KNOWN_PONTIS_FLAGLESS = new Set(["--json", "--install", "--no-install"]);
 
 function extractChildArgs(...commands: string[]): string[] {
   const args = process.argv.slice(2);
@@ -847,6 +897,7 @@ function extractChildArgs(...commands: string[]): string[] {
     const arg = args[i];
 
     // Exact match: --flag value (two separate args)
+    if (KNOWN_PONTIS_FLAGLESS.has(arg)) continue;
     if (KNOWN_PONTIS_FLAGS.has(arg)) {
       i++; // skip the value arg too
       continue;

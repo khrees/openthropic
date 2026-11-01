@@ -14,6 +14,7 @@ import {
   type PontisPreferences,
   type ProviderType,
 } from "./preferences";
+import { resolveDefaultModel } from "../model-defaults";
 
 const __CLI_DIR = dirname(fileURLToPath(import.meta.url));
 // In dev mode (tsx running src/cli/index.ts), ROOT is the project root (parent of src/).
@@ -83,13 +84,10 @@ export function getLocalApiKey(): string {
   if (secureKey) {
     return secureKey;
   }
-  
-  // Fall back to environment variables
-  return (
-    process.env.LOCAL_API_KEY ||
-    process.env.OPENAI_API_KEY ||
-    "local-model-dummy-api-key-value-32-chars-long"
-  );
+
+  // LOCAL_API_KEY may point at an arbitrary endpoint — never fall back to
+  // real OpenAI credentials here.
+  return process.env.LOCAL_API_KEY || "local-model-dummy-api-key-value-32-chars-long";
 }
 
 export function getGoogleApiKey(): string | null {
@@ -115,17 +113,7 @@ export function getCloudflareUpstreamUrl(accountId: string, gatewayId?: string):
 }
 
 export function getDefaultModelForProvider(provider?: ProviderType | string | null): string {
-  switch (provider) {
-    case "cloudflare":
-      return "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
-    case "local":
-      return "llama3";
-    case "google":
-      return "gemini-2.5-flash";
-    case "opencode":
-    default:
-      return "mimo-v2.5-free";
-  }
+  return resolveDefaultModel(provider);
 }
 
 export function getProviderDisplayName(provider?: ProviderType | string | null): string {
@@ -164,24 +152,26 @@ export interface ResolveInput {
   hasGoogleKey?: boolean;
 }
 
-const OPENCODE_SPECIFIC_MODELS = new Set([
-  "mimo-v2.5-free",
-  "deepseek-v4-flash-free",
-  "nemotron-3.5-lightning-free",
-  "nemotron-3-ultra-free",
-  "hy3-free",
-  "laguna-s-2.1-free",
-  "qwen3.6-plus",
-  "qwen3.7-plus",
-  "kimi-k3",
-  "minimax-m3",
-  "minimax-m2.7",
-  "minimax-m2.5",
-  "glm-5.2",
-  "grok-4.6",
-  "grok-4.5",
-  "gemini-3.7-flash",
-]);
+// Prefix list instead of exhaustive IDs — new catalog variants stay covered,
+// so the local-provider compatibility guard never needs per-model edits.
+const LOCAL_INCOMPATIBLE_PREFIXES = [
+  "mimo",
+  "deepseek-v",
+  "deepseek-r1",
+  "nemotron-3",
+  "hy3",
+  "laguna",
+  "qwen3.",
+  "kimi-",
+  "minimax-",
+  "glm-5",
+  "grok-4",
+  "gemini-3",
+  "big-pickle",
+  "flint-",
+  "beam-",
+  "jev-",
+];
 
 /**
  * Check if a model string is compatible with a given provider.
@@ -202,7 +192,11 @@ export function isModelCompatibleWithProvider(
     return !model.startsWith("@cf/") && !model.startsWith("http://") && !model.startsWith("https://");
   }
   if (provider === "local") {
-    return !model.startsWith("@cf/") && !model.endsWith("-free") && !OPENCODE_SPECIFIC_MODELS.has(model);
+    return (
+      !model.startsWith("@cf/") &&
+      !model.endsWith("-free") &&
+      !LOCAL_INCOMPATIBLE_PREFIXES.some((p) => model.startsWith(p))
+    );
   }
   return true;
 }

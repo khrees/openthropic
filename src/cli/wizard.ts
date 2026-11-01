@@ -19,11 +19,11 @@ import {
   fetchCloudflareModels,
   sortCloudflareModels,
   KNOWN_CLOUDFLARE_MODELS,
-  DEFAULT_CLOUDFLARE_MODEL,
 } from "./provider-cloudflare";
+import { resolveDefaultModel } from "../model-defaults";
 import { setupGoogleInteractive, getGoogleApiKeyInteractive, fetchGoogleModels } from "./provider-google";
 import { WizardStateMachine, type WizardContext } from "./wizard-machine";
-import { createWizardSteps } from "./wizard-steps";
+import { createWizardSteps, startModelPrefetch } from "./wizard-steps";
 import { startProxy, killActiveProxy } from "./proxy-manager";
 import {
   launchClient,
@@ -116,6 +116,9 @@ export async function runInteractiveWizard(env: PontisEnv) {
     apiKey: env.apiKey,
   };
 
+  // Kick the model catalog fetch off before the first prompt so the pick
+  // list is often ready before the user finishes reading.
+  startModelPrefetch().catch(() => {});
   const steps = createWizardSteps();
   const machine = new WizardStateMachine(initialContext, steps);
   const result = await machine.run();
@@ -139,7 +142,7 @@ export async function runInteractiveWizard(env: PontisEnv) {
   const provider = result.provider || "opencode";
   const model =
     result.model ||
-    (provider === "cloudflare" ? DEFAULT_CLOUDFLARE_MODEL : "mimo-v2.5-free");
+    resolveDefaultModel(provider);
   const apiKey = result.apiKey || (provider === "local" ? getLocalApiKey() : "");
   const upstreamUrl = result.upstreamUrl;
 
@@ -230,7 +233,9 @@ export async function runWithConfig(
   if (upstreamFormat) process.env.PONTIS_UPSTREAM_FORMAT = upstreamFormat;
   process.env.PONTIS_PROVIDER = provider;
 
-  if (!apiKey) error("API key required.");
+  if (!apiKey && !(provider === "opencode")) error("API key required.");
+  // OpenCode free tier runs without any API key.
+  if (provider === "opencode") apiKey = apiKey || "pontis";
   if (!model) error("Model required.");
 
   updateLastUsed(clientCmd as ClientName | "server", provider, model);
@@ -302,7 +307,7 @@ async function launchProxyAndClient(
     if (clientCmd === "codex" || clientCmd === "server") {
       process.env.OPENAI_API_KEY = apiKey;
     }
-    const proxyInfo = await startProxy(model, false);
+    const proxyInfo = await startProxy(model, clientCmd === "codex");
     let proxyUrl = proxyInfo.proxyUrl;
 
     switch (clientCmd) {
@@ -311,11 +316,11 @@ async function launchProxyAndClient(
         badge("muted", "Configured Pi provider in ~/.pi/agent/models.json");
         break;
       case "opencode":
-        setupOpenCodeProvider(apiKey, proxyUrl);
-        badge("muted", "Configured OpenCode proxy auth in ~/.local/share/opencode/auth.json");
+        setupOpenCodeProvider(apiKey, model, proxyUrl);
+        badge("muted", "Configured OpenCode provider in ~/.config/opencode/opencode.json");
         break;
       case "codex":
-        setupCodexProvider(proxyUrl);
+        setupCodexProvider(proxyUrl, model);
         badge("muted", "Configured Codex profile in ~/.codex/pontis.config.toml");
         break;
     }
@@ -336,6 +341,14 @@ async function launchProxyAndClient(
 
       process.env.PONTIS_PROVIDER = provider;
       process.env.PONTIS_MODEL = model;
+      // The respawned proxy inherits this env — dead keys cause wrong-provider
+      // auth failures, so refresh/clear them alongside the provider switch.
+      if (apiKey) process.env.PONTIS_API_KEY = apiKey;
+      else delete process.env.PONTIS_API_KEY;
+      if (clientCmd === "codex" || clientCmd === "server") {
+        if (apiKey) process.env.OPENAI_API_KEY = apiKey;
+        else delete process.env.OPENAI_API_KEY;
+      }
       if (upstreamUrl) {
         process.env.PONTIS_UPSTREAM_URL = upstreamUrl;
       } else {
@@ -349,7 +362,7 @@ async function launchProxyAndClient(
       });
       updateLastUsed(clientCmd as ClientName | "server", provider, model);
 
-      const updatedProxy = await startProxy(model, false);
+      const updatedProxy = await startProxy(model, clientCmd === "codex");
       proxyUrl = updatedProxy.proxyUrl;
 
       switch (clientCmd) {
@@ -358,11 +371,12 @@ async function launchProxyAndClient(
           badge("muted", "Updated Pi provider in ~/.pi/agent/models.json");
           break;
         case "opencode":
-          setupOpenCodeProvider(apiKey, proxyUrl);
-          badge("muted", "Updated OpenCode proxy auth");
+          setupOpenCodeProvider(apiKey, model, proxyUrl);
+          badge("muted", "Updated OpenCode provider config");
           break;
         case "codex":
-          setupCodexProvider(proxyUrl);
+          setupCodexProvider(proxyUrl, model);
+          badge("muted", "Updated Codex profile in ~/.codex/pontis.config.toml");
           break;
       }
 
@@ -370,7 +384,11 @@ async function launchProxyAndClient(
     }
 
     if (!ok) {
-      process.exit(1);
+      // Exit without process.exit so `finally` still cleans up the proxy and
+      // client provider entries.
+      badge("error", "Connectivity check failed — see recovery guidance above.");
+      process.exitCode = 1;
+      return;
     }
 
     await launchClient(clientCmd, model, apiKey, extraArgs, proxyUrl);
@@ -386,7 +404,7 @@ async function launchProxyAndClient(
         cleanupCodexProvider();
         break;
     }
-    killActiveProxy();
+    await killActiveProxy();
     process.removeAllListeners("SIGINT");
     process.removeAllListeners("SIGTERM");
   }
@@ -492,7 +510,7 @@ async function promptRecovery(
     availableModels = availableModels.filter((m) => m !== failedModel);
   }
 
-  const ACTION_SWITCH = `🔄  Switch AI Provider (Google Gemini [100% Free], Local AI, Cloudflare)`;
+  const ACTION_SWITCH = `🔄  Switch AI Provider (Google, Local, Cloudflare)`;
   const ACTION_CONFIG = `🔑  Configure / Enter API Key for ${getProviderDisplayName(provider)}`;
   const ACTION_PROCEED = `▶   Proceed anyway with "${failedModel}" (skip verification)`;
   const ACTION_CANCEL = `${t.muted("Cancel / Exit")}`;
@@ -610,7 +628,8 @@ async function promptRecovery(
     };
   }
 
-  const pickedRaw = opencodeRawMap.get(choice.value) ?? choice.value.replace(/^(Zen|Go) · /, "");
+  // Labels are "Group · model"; map lookups override, prefix strip is a fallback.
+  const pickedRaw = opencodeRawMap.get(choice.value) ?? choice.value.replace(/^(Free|Frontier|Chinese|Others|Zen|Go) · /, "");
   return {
     provider,
     model: pickedRaw,

@@ -147,7 +147,12 @@ export function streamAnthropicToOpenAI(anthropicStream: ReadableStream<Uint8Arr
             case "message_delta": {
               const stopReason = evt.delta?.stop_reason;
               if (stopReason) {
-                const finishReason = stopReason === "tool_use" ? "tool_calls" : "stop";
+                const finishReason =
+                  stopReason === "tool_use"
+                    ? "tool_calls"
+                    : stopReason === "max_tokens"
+                      ? "length"
+                      : "stop";
                 emitChunk({}, finishReason);
               }
               break;
@@ -192,8 +197,8 @@ export function streamAnthropicToOpenAI(anthropicStream: ReadableStream<Uint8Arr
         reader.releaseLock();
       }
 
-      // Send [DONE]
-      enqueueSSE(controller, "[DONE]");
+      // Send [DONE] — must be a proper SSE data line (not JSON-encoded).
+      controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));
       controller.close();
     },
   });

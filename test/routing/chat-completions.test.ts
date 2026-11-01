@@ -73,7 +73,7 @@ describe('POST /v1/chat/completions', () => {
     });
 
     await worker.fetch(request);
-    expect(capturedBody!.model).toBe('mimo-v2.5-free');
+    expect(capturedBody!.model).toBe('glm-5.3-flash-free');
     vi.restoreAllMocks();
   });
 

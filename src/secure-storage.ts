@@ -1,11 +1,11 @@
-import { existsSync, readFileSync, writeFileSync, mkdirSync, unlinkSync, renameSync, chmodSync, copyFileSync } from 'fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, unlinkSync, renameSync, chmodSync, copyFileSync, readdirSync, openSync, closeSync, statSync } from 'fs';
 import { homedir } from 'os';
 import { join } from 'path';
 import * as cryptoModule from 'crypto';
 
-const isNodeEnvironment = typeof process !== 'undefined' && 
-                         process.versions !== undefined && 
-                         process.versions.node !== undefined;
+import { isNodeRuntime } from './env';
+
+const isNodeEnvironment = isNodeRuntime();
 
 const memoryStore: Record<string, string> = {};
 const crypto = cryptoModule && typeof cryptoModule.randomBytes === 'function' ? cryptoModule : null;
@@ -56,17 +56,87 @@ function getEncryptionKey(): Buffer {
       const key = readFileSync(secretFile);
       if (key.length === 32) return key;
       handleCorruptKey(secretFile);
-    } catch {}
+    } catch (err) {
+      // A transient read failure (EACCES/EBUSY…) is NOT proof the key is gone;
+      // regenerating here would overwrite a valid key. Fail loudly instead.
+      throw new Error(
+        `cannot read credential vault key ${secretFile}: ${err instanceof Error ? err.message : err}`,
+      );
+    }
   }
 
   const newKey = crypto.randomBytes(32);
   try {
-    writeFileSync(secretFile, newKey, { mode: 0o600 });
-    // mode only applies on creation, so enforce it explicitly in case the file
-    // already existed with looser permissions.
+    // Exclusive create: if a concurrent process just wrote the key, adopt it.
+    writeFileSync(secretFile, newKey, { mode: 0o600, flag: 'wx' });
     try { chmodSync(secretFile, 0o600); } catch {}
-  } catch {}
+  } catch (err: any) {
+    if (err && err.code === 'EEXIST') {
+      try {
+        const key = readFileSync(secretFile);
+        if (key.length === 32) return key;
+      } catch {}
+      throw new Error(`credential vault key ${secretFile} vanished mid-generation`);
+    }
+    // Encrypting under a key we failed to persist would lose every credential
+    // once this process exits — refuse to run with it.
+    throw new Error(
+      `cannot persist credential vault key ${secretFile}: ${err instanceof Error ? err.message : err}`,
+    );
+  }
   return newKey;
+}
+
+const VAULT_LOCK_FILE = () => join(getStorageDir(), '.vault.lock');
+const VAULT_LOCK_STALE_MS = 5000;
+
+function sleepSync(ms: number): void {
+  // Node main thread can block on Atomics; environments without SAB just no-op.
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {}
+}
+
+/**
+ * Acquire a naive cross-process lock for vault mutations; returns release or null.
+ */
+function acquireVaultLock(timeoutMs = 2000): (() => void) | null {
+  if (!isNodeEnvironment) return null;
+  ensureStorageDir();
+  const lockFile = VAULT_LOCK_FILE();
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      closeSync(openSync(lockFile, 'wx'));
+      return () => { try { unlinkSync(lockFile); } catch {} };
+    } catch (err: any) {
+      if (err && err.code === 'EEXIST') {
+        // A crashed writer leaves a stale lock; take it over after 5s.
+        try {
+          const stat = statSync(lockFile);
+          if (Date.now() - stat.mtimeMs > VAULT_LOCK_STALE_MS) {
+            try { unlinkSync(lockFile); } catch {}
+            continue;
+          }
+        } catch { continue; }
+        if (Date.now() < deadline) {
+          sleepSync(25);
+          continue;
+        }
+        return null;
+      }
+      return null;
+    }
+  }
+}
+
+function withVaultLock(fn: () => void): void {
+  const release = acquireVaultLock();
+  try {
+    fn();
+  } finally {
+    if (release) release();
+  }
 }
 
 function encrypt(data: string): { encrypted: string; iv: string; authTag: string } {
@@ -118,6 +188,11 @@ function loadCredentialStore(): CredentialStore {
     const data = readFileSync(file, 'utf8');
     return JSON.parse(data) as CredentialStore;
   } catch {
+    // Back up the unreadable vault before any later save can overwrite it.
+    try {
+      copyFileSync(file, `${file}.corrupt-${Date.now()}`);
+      warn(`credential vault (${file}) is unreadable/corrupt — backed up a copy`);
+    } catch {}
     return {};
   }
 }
@@ -145,17 +220,20 @@ export function storeCredential(key: string, value: string): void {
     memoryStore[key] = value;
     return;
   }
-  
+
   ensureStorageDir();
-  const store = loadCredentialStore();
-  const { encrypted, iv, authTag } = encrypt(value);
-  store[key] = {
-    encrypted,
-    iv,
-    authTag,
-    timestamp: Date.now(),
-  };
-  saveCredentialStore(store);
+  withVaultLock(() => {
+    // Load inside the lock so concurrent writers never drop each other's keys.
+    const store = loadCredentialStore();
+    const { encrypted, iv, authTag } = encrypt(value);
+    store[key] = {
+      encrypted,
+      iv,
+      authTag,
+      timestamp: Date.now(),
+    };
+    saveCredentialStore(store);
+  });
 }
 
 export function retrieveCredential(key: string): string | null {
@@ -183,10 +261,12 @@ export function deleteCredential(key: string): void {
     delete memoryStore[key];
     return;
   }
-  
-  const store = loadCredentialStore();
-  delete store[key];
-  saveCredentialStore(store);
+
+  withVaultLock(() => {
+    const store = loadCredentialStore();
+    delete store[key];
+    saveCredentialStore(store);
+  });
 }
 
 export function hasCredential(key: string): boolean {
@@ -207,13 +287,24 @@ export function clearAllCredentials(): void {
     return;
   }
 
-  // Overwriting with random data does not reliably erase data on CoW/SSD/
-  // journaled filesystems, so just delete the store and the encryption key.
-  for (const file of [getCredentialsFile(), getSecretKeyFile()]) {
+  withVaultLock(() => {
+    // Delete the store, the key, and all sidecars (tmp + corrupt backups).
+    const credFile = getCredentialsFile();
+    const dir = getStorageDir();
+    const files = [credFile, getSecretKeyFile(), `${credFile}.tmp`];
     try {
-      if (existsSync(file)) unlinkSync(file);
+      for (const f of readdirSync(dir)) {
+        if (f.startsWith('credentials.enc.corrupt-') || f.startsWith('.secret.corrupt')) {
+          files.push(join(dir, f));
+        }
+      }
     } catch {}
-  }
+    for (const file of files) {
+      try {
+        if (existsSync(file)) unlinkSync(file);
+      } catch {}
+    }
+  });
 }
 
 export const CREDENTIAL_KEYS = {

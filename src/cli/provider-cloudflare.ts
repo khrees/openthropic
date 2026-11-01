@@ -7,8 +7,9 @@ import {
 } from "./config";
 import { storeCloudflareApiToken } from "../secure-storage";
 import { getPreferences, savePreferences } from "./preferences";
+import { staticDefaultModel, resolveDefaultModel, saveCatalogSnapshot } from "../model-defaults";
 
-export const DEFAULT_CLOUDFLARE_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+export const DEFAULT_CLOUDFLARE_MODEL = staticDefaultModel("cloudflare");
 
 /**
  * Verified 2026 Cloudflare Workers AI Text Generation Model Catalog
@@ -344,14 +345,15 @@ export async function setupCloudflareInteractive(): Promise<{
   }
 
   let selectedModel = "";
+  const cfFallback = resolveDefaultModel("cloudflare");
   const validateCfModelId = (v: string): string | null =>
     v.startsWith("@cf/")
       ? null
-      : "Cloudflare model IDs start with @cf/ (e.g. @cf/meta/llama-3.3-70b-instruct-fp8-fast)";
+      : `Cloudflare model IDs start with @cf/ (e.g. ${cfFallback})`;
 
   if (total === 0) {
     selectedModel = await inputRequired(
-      "Enter your Cloudflare model ID (e.g. @cf/meta/llama-3.3-70b-instruct-fp8-fast)",
+      `Enter your Cloudflare model ID (e.g. ${cfFallback})`,
       validateCfModelId,
     );
   } else {
@@ -359,6 +361,7 @@ export async function setupCloudflareInteractive(): Promise<{
     const activeModel = prefs.providerModels?.cloudflare || prefs.defaultModel;
 
     const groups = categorizeCloudflareModels(rawModels);
+    saveCatalogSnapshot("cloudflare", rawModels, groups.free);
     const categories: { key: string; name: string; desc: string; models: string[] }[] = [];
 
     if (groups.free.length > 0) {

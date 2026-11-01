@@ -3,7 +3,7 @@ import { existsSync, readFileSync, writeFileSync, unlinkSync, mkdirSync } from "
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { t, SYM, badge, kv, createSpinner, warn, section } from "./ui";
-import { redactKey } from "../redact";
+import { redactSecrets } from "../redact";
 import { PROXY_URL } from "./proxy-manager";
 import { PI_AGENT_DIR, PI_MODELS_FILE, OPENCODE_AUTH_FILE, OPENCODE_DATA_DIR } from "./config";
 import {
@@ -108,23 +108,54 @@ export function setupPiProvider(apiKey: string, model?: string, proxyUrl = PROXY
   }
 }
 
-const OPENCODE_PROVIDER_ID = "openai";
+const OPENCODE_PROVIDER_ID = "pontis";
+const OPENCODE_CONFIG_FILE = join(homedir(), ".config", "opencode", "opencode.json");
 
-export function setupOpenCodeProvider(apiKey: string, proxyUrl = PROXY_URL): void {
+export function setupOpenCodeProvider(
+  apiKey: string,
+  model: string,
+  proxyUrl = PROXY_URL,
+): void {
   mkdirSync(OPENCODE_DATA_DIR, { recursive: true, mode: 0o700 });
+  mkdirSync(join(homedir(), ".config", "opencode"), { recursive: true, mode: 0o700 });
 
+  // OpenCode requires a custom openai-compatible provider in opencode.json
+  // (options.baseURL + models map); an auth.json entry alone does nothing.
+  let config: Record<string, any> = {};
+  if (existsSync(OPENCODE_CONFIG_FILE)) {
+    try { config = JSON.parse(readFileSync(OPENCODE_CONFIG_FILE, "utf-8")); } catch {}
+  }
+  config.$schema = config.$schema || "https://opencode.ai/config.json";
+  config.provider = config.provider || {};
+  config.provider[OPENCODE_PROVIDER_ID] = {
+    ...(config.provider[OPENCODE_PROVIDER_ID] || {}),
+    npm: "@ai-sdk/openai-compatible",
+    name: "Pontis",
+    options: {
+      ...((config.provider[OPENCODE_PROVIDER_ID]?.options as object) || {}),
+      baseURL: `${proxyUrl}/v1`,
+      ...(apiKey ? { apiKey } : {}),
+    },
+    models: {
+      ...(config.provider[OPENCODE_PROVIDER_ID]?.models || {}),
+      [model]: { name: model, limit: { context: 128000, output: 16384 } },
+    },
+  };
+  writeFileSync(OPENCODE_CONFIG_FILE, JSON.stringify(config, null, 2), {
+    mode: 0o600,
+  });
+
+  // Store the key in our OWN auth.json slot — never touch the built-in
+  // "openai"/"anthropic" entries, which may hold the user's real credentials.
   let existing: Record<string, any> = {};
   if (existsSync(OPENCODE_AUTH_FILE)) {
-    try {
-      existing = JSON.parse(readFileSync(OPENCODE_AUTH_FILE, "utf-8"));
-    } catch {}
+    try { existing = JSON.parse(readFileSync(OPENCODE_AUTH_FILE, "utf-8")); } catch {}
   }
-
-  existing[OPENCODE_PROVIDER_ID] = {
-    apiKey,
-    baseUrl: `${proxyUrl}/v1`,
-  };
-
+  if (apiKey) {
+    existing[OPENCODE_PROVIDER_ID] = { type: "api", key: apiKey };
+  } else {
+    delete existing[OPENCODE_PROVIDER_ID];
+  }
   writeFileSync(OPENCODE_AUTH_FILE, JSON.stringify(existing, null, 2), {
     mode: 0o600,
   });
@@ -134,13 +165,9 @@ export function cleanupOpenCodeProvider(): void {
   if (!existsSync(OPENCODE_AUTH_FILE)) return;
 
   try {
-    const raw = readFileSync(OPENCODE_AUTH_FILE, "utf-8");
-    const content = JSON.parse(raw);
-    const entry = content[OPENCODE_PROVIDER_ID];
-
-    if (entry && typeof entry.baseUrl === "string" && entry.baseUrl.includes("localhost:")) {
+    const content = JSON.parse(readFileSync(OPENCODE_AUTH_FILE, "utf-8"));
+    if (content[OPENCODE_PROVIDER_ID]) {
       delete content[OPENCODE_PROVIDER_ID];
-
       if (Object.keys(content).length === 0) {
         unlinkSync(OPENCODE_AUTH_FILE);
       } else {
@@ -150,6 +177,20 @@ export function cleanupOpenCodeProvider(): void {
       }
     }
   } catch {}
+
+  // Also remove the pontis provider entry from opencode.json.
+  if (existsSync(OPENCODE_CONFIG_FILE)) {
+    try {
+      const config = JSON.parse(readFileSync(OPENCODE_CONFIG_FILE, "utf-8"));
+      if (config.provider?.[OPENCODE_PROVIDER_ID]) {
+        delete config.provider[OPENCODE_PROVIDER_ID];
+        if (!Object.keys(config.provider).length) delete config.provider;
+        writeFileSync(OPENCODE_CONFIG_FILE, JSON.stringify(config, null, 2), {
+          mode: 0o600,
+        });
+      }
+    } catch {}
+  }
 }
 
 export function cleanupPiProvider(): void {
@@ -180,27 +221,70 @@ export function cleanupPiProvider(): void {
 
 const CODEX_PROVIDER_ID = "pontis";
 
-export function setupCodexProvider(proxyUrl = PROXY_URL): void {
-  const dir = join(homedir(), ".codex");
+export function getCodexDir(): string {
+  return process.env.CODEX_HOME || join(homedir(), ".codex");
+}
+
+export function removePontisCodexBlock(text: string): string {
+  return text
+    .replace(/# --- pontis begin ---[\s\S]*?# --- pontis end ---\n?/g, "")
+    .replace(/(?:^|\n)\[profiles\.pontis\][\s\S]*?(?=\n\[|$)/g, "")
+    .replace(/(?:^|\n)\[model_providers\.pontis\][\s\S]*?(?=\n\[|$)/g, "")
+    .replace(/(?:^|\n)profile\s*=\s*"pontis"\r?\n?/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trimEnd() + "\n";
+}
+
+export function setupCodexProvider(proxyUrl = PROXY_URL, model?: string): void {
+  const dir = getCodexDir();
+  const configFile = join(dir, "config.toml");
+  const profileFile = join(dir, `${CODEX_PROVIDER_ID}.config.toml`);
+
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
 
-  const profilePath = join(dir, `${CODEX_PROVIDER_ID}.config.toml`);
-  const profileContent = `\
-model_provider = "${CODEX_PROVIDER_ID}"
+  // In modern Codex (v0.154+), `--profile <name>` layers ~/.codex/<name>.config.toml
+  // and strictly errors if ~/.codex/config.toml contains inline [profiles.pontis].
+  if (existsSync(configFile)) {
+    try {
+      const existing = readFileSync(configFile, "utf-8");
+      const cleaned = removePontisCodexBlock(existing);
+      if (cleaned.trim() !== existing.trim()) {
+        writeFileSync(configFile, cleaned, { mode: 0o600 });
+      }
+    } catch {}
+  }
 
-[model_providers.${CODEX_PROVIDER_ID}]
+  const profileContent = `model_provider = "${CODEX_PROVIDER_ID}"
+${model ? `model = "${model}"\n` : ""}[model_providers.${CODEX_PROVIDER_ID}]
 name = "Pontis Proxy"
 base_url = "${proxyUrl}/v1"
 wire_api = "responses"
 `;
-  writeFileSync(profilePath, profileContent, { mode: 0o600 });
+  writeFileSync(profileFile, profileContent, { mode: 0o600 });
 }
 
 /**
- * Remove the Pontis profile config from ~/.codex/.
+ * Remove ~/.codex/pontis.config.toml and any stale Pontis block from config.toml.
  */
 export function cleanupCodexProvider(): void {
-  // Safe no-op to allow multiple concurrent Codex instances without file deletion races
+  const dir = getCodexDir();
+  const configFile = join(dir, "config.toml");
+  const profileFile = join(dir, `${CODEX_PROVIDER_ID}.config.toml`);
+
+  try {
+    if (existsSync(profileFile)) {
+      unlinkSync(profileFile);
+    }
+  } catch {}
+  if (existsSync(configFile)) {
+    try {
+      const existing = readFileSync(configFile, "utf-8");
+      const cleaned = removePontisCodexBlock(existing);
+      if (cleaned.trim() !== existing.trim()) {
+        writeFileSync(configFile, cleaned, { mode: 0o600 });
+      }
+    } catch {}
+  }
 }
 
 export function launchClient(
@@ -223,7 +307,8 @@ export function launchClient(
 
   kv("Proxy", t.secondary(proxyUrl));
   kv("Model", t.primary(model));
-  if (extraArgs.length > 0) kv("Args", t.muted(extraArgs.join(" ")));
+  if (extraArgs.length > 0)
+    kv("Args", t.muted(redactSecrets(extraArgs.join(" "), apiKey)));
 
   if (clientCmd === "server") {
     badge("info", "Proxy is live — connect your clients");
@@ -238,6 +323,7 @@ export function launchClient(
 
   switch (clientCmd) {
     case "codex":
+      setupCodexProvider(proxyUrl, model);
       childEnv.OPENAI_BASE_URL = `${proxyUrl}/v1`;
       childEnv.OPENAI_API_KEY = apiKey;
       childEnv.PONTIS_API_KEY = apiKey;
@@ -271,7 +357,7 @@ export function launchClient(
       break;
     case "opencode":
       if (!extraArgs.includes("--model")) {
-        extraArgs = ["--model", `openai/${model}`, ...extraArgs];
+        extraArgs = ["--model", `${OPENCODE_PROVIDER_ID}/${model}`, ...extraArgs];
       }
       childEnv.OPENCODE_DISABLE_MODELS_FETCH = "true";
       break;
@@ -301,9 +387,7 @@ export function launchClient(
   const binaryPath = resolveClientBinary(clientCmd as ClientName);
   const binaryName = CLIENTS[clientCmd as ClientName]?.binary || clientCmd;
 
-  const displayArgs = extraArgs.map((a) =>
-    apiKey && a.includes(apiKey) ? a.replaceAll(apiKey, redactKey(apiKey)) : a,
-  );
+  const displayArgs = extraArgs.map((a) => redactSecrets(a, apiKey));
   badge(
     "muted",
     `Spawning: ${t.accent(binaryName)} ${t.muted(displayArgs.join(" "))}`,

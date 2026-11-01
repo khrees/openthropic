@@ -109,7 +109,10 @@ export async function fetchWithTimeout(
   let lastError: unknown = null;
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
-      return await fetch(url, { ...options, signal: controller.signal });
+      const res = await fetch(url, { ...options, signal: controller.signal });
+      // Headers arrived — clear the timer so long SSE bodies aren't aborted.
+      clearTimeout(timeoutId);
+      return res;
     } catch (error) {
       lastError = error;
       if (error instanceof DOMException && error.name === "AbortError") {

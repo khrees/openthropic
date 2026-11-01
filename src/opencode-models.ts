@@ -94,6 +94,7 @@ export function registerOpenCodeCatalogs(zen: string[], go: string[]): void {
 
 function loadCatalogFromCache(): void {
   if (catalogLoaded || !isNodeEnvironment) return;
+  catalogLoaded = true; // even on failure — never re-read per request
   try {
     const cacheFile = process.env.PONTIS_DIR
       ? join(process.env.PONTIS_DIR, "models_cache.json")
@@ -104,6 +105,26 @@ function loadCatalogFromCache(): void {
       registerOpenCodeCatalogs(cache.zen, cache.go);
     }
   } catch {}
+}
+
+// In-memory copy of the persistent free-model list (read once per process).
+let cachedFreeModels: Set<string> | null = null;
+
+function loadFreeModelsFromCache(): Set<string> | null {
+  if (cachedFreeModels || !isNodeEnvironment) return cachedFreeModels;
+  try {
+    const cacheFile = process.env.PONTIS_DIR
+      ? join(process.env.PONTIS_DIR, "models_cache.json")
+      : join(homedir(), ".pontis", "models_cache.json");
+    if (existsSync(cacheFile)) {
+      const cache = JSON.parse(readFileSync(cacheFile, "utf-8"));
+      const freeList: string[] = Array.isArray(cache.freeModels)
+        ? cache.freeModels
+        : (Array.isArray(cache.models) ? cache.models.filter((m: string) => typeof m === "string" && (m.endsWith("-free") || FREE_MODEL_EXCEPTIONS.has(m))) : []);
+      cachedFreeModels = new Set(freeList.map((m) => String(m).toLowerCase()));
+    }
+  } catch {}
+  return cachedFreeModels;
 }
 
 const RESPONSES_API_PREFIXES = [
@@ -144,7 +165,23 @@ export function isFreeOpenCodeModel(model: string, modelObj?: any): boolean {
 
   const lower = id.toLowerCase();
 
-  // Explicitly reject non-free prefixes: kimi, glm, grok, minimax, claude, gpt, gemini, qwen
+  // ── Free-by-suffix checks first: paid families also publish "-free" SKUs. ──
+  if (
+    lower.endsWith("-free") ||
+    lower.endsWith("_free") ||
+    lower.includes("-free-") ||
+    lower.includes(":free") ||
+    lower.includes("/free")
+  ) {
+    return true;
+  }
+
+  // Static exception (big-pickle — free despite no suffix)
+  if (FREE_MODEL_EXCEPTIONS.has(lower) || FREE_MODEL_EXCEPTIONS.has(id)) {
+    return true;
+  }
+
+  // ── Paid checks ───────────────────────────────────────────────────────────
   if (NON_FREE_PREFIXES.some((p) => lower.startsWith(p))) {
     return false;
   }
@@ -169,22 +206,6 @@ export function isFreeOpenCodeModel(model: string, modelObj?: any): boolean {
     }
   }
 
-  // Suffix / naming pattern conventions
-  if (
-    lower.endsWith("-free") ||
-    lower.endsWith("_free") ||
-    lower.includes("-free-") ||
-    lower.includes(":free") ||
-    lower.includes("/free")
-  ) {
-    return true;
-  }
-
-  // Static exception set (e.g. big-pickle)
-  if (FREE_MODEL_EXCEPTIONS.has(lower) || FREE_MODEL_EXCEPTIONS.has(id)) {
-    return true;
-  }
-
   // Free model families without explicit -free suffix: nemotron, ling, mimo
   if (
     lower.startsWith("nemotron") ||
@@ -199,23 +220,11 @@ export function isFreeOpenCodeModel(model: string, modelObj?: any): boolean {
     return true;
   }
 
-  // Check persistent cache if running in Node environment
-  if (isNodeEnvironment) {
-    try {
-      const cacheFile = process.env.PONTIS_DIR
-        ? join(process.env.PONTIS_DIR, "models_cache.json")
-        : join(homedir(), ".pontis", "models_cache.json");
-      if (existsSync(cacheFile)) {
-        const cache = JSON.parse(readFileSync(cacheFile, "utf-8"));
-        const freeList: string[] = Array.isArray(cache.freeModels)
-          ? cache.freeModels
-          : (Array.isArray(cache.models) ? cache.models.filter((m: string) => typeof m === "string" && (m.endsWith("-free") || FREE_MODEL_EXCEPTIONS.has(m))) : []);
-        if (freeList.includes(id) || freeList.includes(lower)) {
-          discoveredFreeModels.add(id);
-          return true;
-        }
-      }
-    } catch {}
+  // Check persistent cache (Node only; read once, then served from memory)
+  const freeList = loadFreeModelsFromCache();
+  if (freeList && (freeList.has(id) || freeList.has(lower))) {
+    discoveredFreeModels.add(id);
+    return true;
   }
 
   return false;

@@ -6,6 +6,7 @@ import type {
   OpenAIUsage,
   ResponseInputItem,
 } from "../../types";
+import { warnLog } from "../../logger";
 
 export interface ResponsesUpstreamRequest {
   model: string;
@@ -193,6 +194,10 @@ export function streamResponsesToChatCompletion(
       `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`,
     );
 
+  // Distinct indexes so index-keyed parsers don't merge parallel calls.
+  let toolCallIndex = 0;
+  let emittedToolCall = false;
+
   return new ReadableStream<Uint8Array>({
     async start(controller) {
       const reader = responsesStream.getReader();
@@ -242,14 +247,23 @@ export function streamResponsesToChatCompletion(
                 }
               }
               hasStreamedText = false;
+            } else if (
+              (evt.type === "response.reasoning_text.delta" || evt.type === "response.reasoning.delta") &&
+              typeof evt.delta === "string" &&
+              evt.delta
+            ) {
+              // Forward reasoning deltas so Codex keeps its chain-of-thought.
+              controller.enqueue(chunk({ reasoning_content: evt.delta }, null));
             } else if (evt.type === "response.output_item.done" && evt.item?.type === "function_call") {
               const item = evt.item;
+              emittedToolCall = true;
+              const callIdx = toolCallIndex++;
               controller.enqueue(
                 chunk(
                   {
                     tool_calls: [
                       {
-                        index: 0,
+                        index: callIdx,
                         id: item.call_id || item.id,
                         type: "function",
                         function: {
@@ -263,14 +277,15 @@ export function streamResponsesToChatCompletion(
                 ),
               );
             } else if (evt.type === "response.completed" || evt.type === "response.done" || evt.type === "response.incomplete") {
-              finish("stop");
+              finish(emittedToolCall ? "tool_calls" : "stop");
             } else if (evt.type === "response.failed" || evt.type === "response.error") {
+              warnLog(`[Responses→Chat stream] Upstream ${evt.type}`);
               finish("stop");
             }
           }
         }
         buffer += decoder.decode();
-        finish("stop");
+        finish(emittedToolCall ? "tool_calls" : "stop");
       } catch {
         try {
           finish("stop");

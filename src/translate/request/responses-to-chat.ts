@@ -439,6 +439,10 @@ export function buildChatRequest(
   }
 
   if (req.max_tokens !== undefined) chatReq.max_tokens = req.max_tokens;
+  if ((req as any).max_output_tokens !== undefined && chatReq.max_tokens === undefined) {
+    // Responses clients send max_output_tokens; chat upstreams use max_tokens.
+    chatReq.max_tokens = (req as any).max_output_tokens;
+  }
   if (req.temperature !== undefined) chatReq.temperature = req.temperature;
   if (req.top_p !== undefined) chatReq.top_p = req.top_p;
 

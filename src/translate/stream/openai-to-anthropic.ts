@@ -1,5 +1,6 @@
 import { extractCachedTokens, extractOutputTokens, extractUncachedInputTokens } from '../../cache';
 import { warnLog } from '../../logger';
+import { isDebug } from '../../env';
 import { OpenAIUsage } from '../../types';
 
 const MAX_BUFFER_SIZE = 10 * 1024 * 1024; // 10MB
@@ -47,6 +48,8 @@ export function streamOpenAIToAnthropic(openaiStream: ReadableStream<Uint8Array>
       const reader = openaiStream.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
+      // Parallel calls interleave deltas; route by index.
+      const streamIndexToId = new Map<number, string>();
 
       function processStreamDelta(delta: StreamDelta, parsed: ParsedChunk) {
         // Capture usage from any chunk that has it
@@ -67,7 +70,12 @@ export function streamOpenAIToAnthropic(openaiStream: ReadableStream<Uint8Array>
         // Handle tool calls
         if (delta.tool_calls && delta.tool_calls.length > 0) {
           for (const toolCall of delta.tool_calls) {
-            const toolCallId = toolCall.id;
+            // Chunks carry `index` on every delta; route to the right call.
+            const tcIndex = (toolCall as any).index as number | undefined;
+            let toolCallId = toolCall.id;
+            if (!toolCallId && tcIndex !== undefined && streamIndexToId.has(tcIndex)) {
+              toolCallId = streamIndexToId.get(tcIndex)!;
+            }
 
             if (toolCallId && toolCallId !== currentToolCallId) {
               if (isToolUse || hasStartedTextBlock || hasStartedThinkingBlock) {
@@ -83,6 +91,7 @@ export function streamOpenAIToAnthropic(openaiStream: ReadableStream<Uint8Array>
               currentToolCallId = toolCallId;
               contentBlockIndex++;
               toolCallJsonMap.set(toolCallId, "");
+              if (tcIndex !== undefined) streamIndexToId.set(tcIndex, toolCallId);
 
               const toolBlock = {
                 type: "tool_use",
@@ -248,7 +257,7 @@ export function streamOpenAIToAnthropic(openaiStream: ReadableStream<Uint8Array>
           }
 
           const chunk = decoder.decode(value, { stream: true });
-          if (process.env.PONTIS_DEBUG === "true") {
+          if (isDebug()) {
             console.log(`[Stream Chunk Received from Upstream]:`, chunk);
           }
           buffer += chunk;
@@ -323,6 +332,12 @@ export async function aggregateChatStreamToJson(
   let finishReason: "stop" | "length" | "tool_calls" | "content_filter" | null = "stop";
   let promptTokens = 0;
   let completionTokens = 0;
+  let cachedTokens = 0;
+  // tool_calls streamed by index → joined arguments
+  const toolCallsByIndex = new Map<
+    number,
+    { id: string; name: string; arguments: string }
+  >();
 
   try {
     while (true) {
@@ -338,14 +353,34 @@ export async function aggregateChatStreamToJson(
         if (dataStr === "[DONE]") continue;
         try {
           const parsed = JSON.parse(dataStr);
-          const delta = parsed.choices?.[0]?.delta?.content;
-          if (delta) content += delta;
-          if (parsed.choices?.[0]?.finish_reason) {
-            finishReason = parsed.choices[0].finish_reason;
+          const choice = parsed.choices?.[0];
+          const delta = choice?.delta;
+          if (delta?.content) content += delta.content;
+          if (Array.isArray(delta?.tool_calls)) {
+            for (const tc of delta.tool_calls) {
+              const idx = tc.index ?? 0;
+              const entry = toolCallsByIndex.get(idx) || {
+                id: "",
+                name: "",
+                arguments: "",
+              };
+              if (tc.id) entry.id = tc.id;
+              if (tc.function?.name) entry.name += tc.function.name;
+              if (tc.function?.arguments) entry.arguments += tc.function.arguments;
+              toolCallsByIndex.set(idx, entry);
+            }
+          }
+          if (choice?.finish_reason) {
+            finishReason = choice.finish_reason;
           }
           if (parsed.usage) {
-            promptTokens = parsed.usage.prompt_tokens || 0;
-            completionTokens = parsed.usage.completion_tokens || 0;
+            promptTokens = parsed.usage.prompt_tokens || parsed.usage.input_tokens || 0;
+            completionTokens = parsed.usage.completion_tokens || parsed.usage.output_tokens || 0;
+            cachedTokens =
+              parsed.usage.cache_read_input_tokens ||
+              parsed.usage.prompt_tokens_details?.cached_tokens ||
+              parsed.usage.input_tokens_details?.cached_tokens ||
+              0;
           }
         } catch {}
       }
@@ -353,6 +388,15 @@ export async function aggregateChatStreamToJson(
   } finally {
     reader.releaseLock();
   }
+
+  const toolCalls = [...toolCallsByIndex.entries()]
+    .sort(([a], [b]) => a - b)
+    .map(([, tc]) => ({
+      id: tc.id || `call_${Date.now()}_${tc.name}`,
+      type: "function" as const,
+      function: { name: tc.name, arguments: tc.arguments },
+    }));
+  if (toolCalls.length > 0 && finishReason === "stop") finishReason = "tool_calls";
 
   return {
     id: `chatcmpl_${Date.now()}`,
@@ -362,7 +406,11 @@ export async function aggregateChatStreamToJson(
     choices: [
       {
         index: 0,
-        message: { role: "assistant", content },
+        message: {
+          role: "assistant",
+          content: content || (toolCalls.length > 0 ? null : ""),
+          ...(toolCalls.length > 0 ? { tool_calls: toolCalls as any } : {}),
+        },
         finish_reason: finishReason,
       },
     ],
@@ -370,6 +418,7 @@ export async function aggregateChatStreamToJson(
       prompt_tokens: promptTokens,
       completion_tokens: completionTokens,
       total_tokens: promptTokens + completionTokens,
-    },
+      ...(cachedTokens ? { cache_read_input_tokens: cachedTokens } : {}),
+    } as any,
   };
 }

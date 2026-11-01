@@ -32,6 +32,11 @@ export function section(title: string) {
   console.log(`\n  ${t.primary(SYM.bullet)} ${t.bold(title)}`);
 }
 
+/** Sub-section for nested grouping */
+export function subsection(title: string) {
+  console.log(`    ${t.muted(SYM.dot)} ${t.bold(title)}`);
+}
+
 /** Status badge */
 export function badge(
   type: "success" | "warning" | "error" | "info" | "muted",
@@ -103,6 +108,50 @@ export async function selectProviderInteractive(
   return providers[result.index] || "opencode";
 }
 
+const ANSI_REGEX = /\x1B\[[0-9;]*[a-zA-Z]/g;
+
+export function stripAnsi(str: string): string {
+  return str.replace(ANSI_REGEX, "");
+}
+
+function stringVisualWidth(str: string): number {
+  const plain = stripAnsi(str);
+  let width = 0;
+  for (const char of plain) {
+    const code = char.codePointAt(0) || 0;
+    if (
+      (code >= 0x1100 && code <= 0x115f) ||
+      (code >= 0x2329 && code <= 0x232a) ||
+      (code >= 0x2e80 && code <= 0xa4cf) ||
+      (code >= 0xac00 && code <= 0xd7a3) ||
+      (code >= 0xf900 && code <= 0xfaff) ||
+      (code >= 0xfe10 && code <= 0xfe19) ||
+      (code >= 0xfe30 && code <= 0xfe6f) ||
+      (code >= 0xff00 && code <= 0xff60) ||
+      (code >= 0xffe0 && code <= 0xffe6) ||
+      (code >= 0x1f300 && code <= 0x1f9ff)
+    ) {
+      width += 2;
+    } else {
+      width += 1;
+    }
+  }
+  return width;
+}
+
+function countOutputRows(text: string, cols: number): number {
+  const lines = text.split("\n");
+  if (lines.length > 0 && lines[lines.length - 1] === "") {
+    lines.pop();
+  }
+  let rows = 0;
+  for (const l of lines) {
+    const w = stringVisualWidth(l);
+    rows += Math.max(1, Math.ceil(w / cols));
+  }
+  return rows;
+}
+
 export async function selectClientInteractive(
   clientStatus?: Record<string, boolean>,
   defaultClient?: string,
@@ -113,7 +162,7 @@ export async function selectClientInteractive(
     { id: "hermes", name: "Hermes Agent", desc: "Autonomous AI agent by Nous Research" },
     { id: "opencode", name: "OpenCode", desc: "Open-source coding agent (opencode.ai)" },
     { id: "pi", name: "Pi", desc: "The Pi coding agent (pi.dev)" },
-    { id: "server", name: "Server", desc: "Run proxy server only (no client launcher)" },
+    { id: "server", name: "Server", desc: "Run proxy server only (no client)" },
   ];
 
   let defaultIdx = 0;
@@ -281,26 +330,53 @@ export interface SelectResult<T extends string = string> {
 }
 
 /** Numbered selection menu with keyboard navigation (Tab/Shift-Tab, Arrow keys, Numbers, PageUp/Down, Enter) */
-export async function select<T extends string>(
+export interface SelectItem {
+  label: string;
+  value: string;
+  isCustom?: boolean;
+  isBack?: boolean;
+  isHeader?: boolean;
+  description?: string;
+}
+
+export interface SelectOptions {
+  allowCustom?: boolean;
+  defaultIndex?: number;
+  customLabel?: string;
+  pageSize?: number;
+  allowBack?: boolean;
+  backLabel?: string;
+  filterable?: boolean;
+}
+
+export interface SelectResult<T extends string = string> {
+  value: T;
+  index: number;
+  isBack?: boolean;
+}
+
+/** Numbered selection menu with keyboard navigation and live filtering */
+export async function select<T extends string = string>(
   label: string,
-  options: T[],
+  options: T[] | SelectItem[],
   config: SelectOptions = {},
 ): Promise<SelectResult<T>> {
   const allowCustom = config.allowCustom ?? true;
   const allowBack = config.allowBack ?? false;
+  const filterable = config.filterable ?? true;
   const rawCustomLabel = config.customLabel || "Custom (enter manually)";
   const cleanCustomLabel = rawCustomLabel.replace(/^✏️\s*/, "").trim();
   const backLabel = config.backLabel || "← Back";
 
-  const items: { label: string; value: T; isCustom?: boolean; isBack?: boolean }[] = options.map((opt) => ({
-    label: opt,
-    value: opt,
-  }));
+  const items: SelectItem[] = typeof options[0] === "string"
+    ? options.map((opt) => ({ label: opt, value: opt }))
+    : options;
+
   if (allowCustom) {
-    items.push({ label: cleanCustomLabel || "Custom (enter manually)", value: "" as T, isCustom: true });
+    items.push({ label: cleanCustomLabel || "Custom (enter manually)", value: "" as any, isCustom: true });
   }
   if (allowBack) {
-    items.push({ label: backLabel, value: "__BACK__" as T, isBack: true });
+    items.push({ label: backLabel, value: "__BACK__" as any, isBack: true });
   }
 
   const initialIndex =
@@ -310,7 +386,6 @@ export async function select<T extends string>(
       ? config.defaultIndex
       : 0;
 
-  // Non-TTY fallback (for CI, test runners, or non-interactive pipes)
   if (!process.stdin.isTTY) {
     console.log(`  ${t.secondary("?")} ${label}`);
     for (let i = 0; i < items.length; i++) {
@@ -322,10 +397,7 @@ export async function select<T extends string>(
     const defaultHint = `, default: ${initialIndex + 1}`;
 
     while (true) {
-      const rl = createInterface({
-        input: process.stdin,
-        output: process.stdout,
-      });
+      const rl = createInterface({ input: process.stdin, output: process.stdout });
       const answer = await new Promise<string>((resolve) => {
         let settled = false;
         rl.question(`  ${t.muted(`Enter choice [1-${extra}${defaultHint}]:`)} `, (a) => {
@@ -334,101 +406,99 @@ export async function select<T extends string>(
           rl.close();
           resolve(a.trim());
         });
-        // Closed stdin (CI / piped) never fires the question callback — fall
-        // back to the default choice instead of hanging forever.
         rl.on("close", () => {
           if (settled) return;
           settled = true;
-          console.error(`  ${t.muted(`(no interactive input — using default: ${initialIndex + 1})`)}`);
           resolve("");
         });
       });
 
       if (answer === "") {
         const item = items[initialIndex];
-        return {
-          value: item.value,
-          index: item.isCustom ? -1 : item.isBack ? -2 : initialIndex,
-          isBack: item.isBack,
-        };
+        return { value: item.value as T, index: item.isCustom ? -1 : item.isBack ? -2 : initialIndex, isBack: item.isBack };
       }
 
       const num = parseInt(answer, 10);
       if (!isNaN(num) && num >= 1 && num <= extra) {
         const item = items[num - 1];
-        return {
-          value: item.value,
-          index: item.isCustom ? -1 : item.isBack ? -2 : num - 1,
-          isBack: item.isBack,
-        };
+        return { value: item.value as T, index: item.isCustom ? -1 : item.isBack ? -2 : num - 1, isBack: item.isBack };
       }
       console.log(`  ${t.warning("Please enter 1–" + extra)}`);
     }
   }
 
-  // Interactive TTY Mode with windowed pagination and keyboard navigation
   return new Promise((resolve) => {
     let selectedIndex = initialIndex;
-    let renderedLines = 0;
-    let numberBuffer = "";
-    let numberTimer: NodeJS.Timeout | null = null;
-    const PAGE_LIMIT = config.pageSize || 10;
+    let renderedRows = 0;
+    let filterText = "";
+    const termRows = process.stdout.rows || 24;
+    const maxPage = Math.max(3, termRows - 5);
+    const PAGE_LIMIT = Math.min(config.pageSize || 10, maxPage);
 
     const render = () => {
-      // Clear previously rendered lines (cursor control only works on a TTY)
-      if (renderedLines > 0 && IS_OUT_TTY) {
-        process.stdout.write(`\x1B[${renderedLines}A\x1B[0J`);
+      if (renderedRows > 0 && IS_OUT_TTY) {
+        process.stdout.write(`\r\x1B[${renderedRows}A\x1B[0J`);
       }
 
       const navHint = allowBack
         ? "(Tab/↑↓ navigate, Enter select, Esc/← Back)"
         : "(Tab/↑↓ navigate, Enter select)";
+
       let output = `  ${t.secondary("?")} ${t.bold(label)} ${t.muted(navHint)}\n`;
-      let lines = 1;
 
-      const pageSize = Math.min(items.length, PAGE_LIMIT);
+      if (filterable) {
+        output += `    ${t.muted("Filter:")} ${t.accent(filterText || "...")} ${t.dim(" (type to search)")}\n`;
+      }
+
+      const filteredItems = items.filter(item =>
+        !item.isHeader || item.label.toLowerCase().includes(filterText.toLowerCase()) || true // Headers always show unless specifically filtered
+      ).filter(item =>
+        item.isHeader || item.label.toLowerCase().includes(filterText.toLowerCase())
+      );
+
+      const pageSize = Math.min(filteredItems.length, PAGE_LIMIT);
       let startIdx = 0;
-      let endIdx = items.length;
+      let endIdx = filteredItems.length;
 
-      if (items.length > pageSize) {
+      if (filteredItems.length > pageSize) {
         const half = Math.floor(pageSize / 2);
         if (selectedIndex <= half) {
           startIdx = 0;
           endIdx = pageSize;
-        } else if (selectedIndex >= items.length - half) {
-          startIdx = items.length - pageSize;
-          endIdx = items.length;
+        } else if (selectedIndex >= filteredItems.length - half) {
+          startIdx = filteredItems.length - pageSize;
+          endIdx = filteredItems.length;
         } else {
           startIdx = selectedIndex - half;
           endIdx = startIdx + pageSize;
         }
       }
 
-      if (startIdx > 0) {
-        output += `    ${t.muted(`▲ ${startIdx} more above`)}\n`;
-        lines++;
-      }
+      if (startIdx > 0) output += `    ${t.muted(`▲ ${startIdx} more above`)}\n`;
 
       for (let i = startIdx; i < endIdx; i++) {
+        const item = filteredItems[i];
+        if (item.isHeader) {
+          output += `\n  ${t.muted(t.bold(item.label.toUpperCase()))}\n`;
+          continue;
+        }
         const isSelected = selectedIndex === i;
         const pointer = isSelected ? t.primary("❯") : " ";
         const num = String(i + 1).padStart(2);
-        const itemLabel = items[i].label;
 
         if (isSelected) {
-          output += `  ${pointer} ${t.bold(t.primary(num))} ${t.bold(t.accent(itemLabel))}\n`;
+          output += `  ${pointer} ${t.bold(t.primary(num))} ${t.bold(t.accent(item.label))}\n`;
         } else {
-          output += `  ${pointer} ${t.muted(num)} ${t.muted(itemLabel)}\n`;
+          output += `  ${pointer} ${t.muted(num)} ${t.muted(item.label)}\n`;
         }
-        lines++;
       }
 
-      if (endIdx < items.length) {
-        output += `    ${t.muted(`▼ ${items.length - endIdx} more below`)}\n`;
-        lines++;
+      if (endIdx < filteredItems.length) {
+        output += `    ${t.muted(`▼ ${filteredItems.length - endIdx} more below`)}\n`;
       }
 
-      renderedLines = lines;
+      const cols = process.stdout.columns || 80;
+      renderedRows = countOutputRows(output, cols);
       process.stdout.write(output);
     };
 
@@ -437,19 +507,15 @@ export async function select<T extends string>(
       process.stdin.setRawMode(true);
     }
     process.stdin.resume();
-
-    // Hide cursor during navigation (TTY only)
     if (IS_OUT_TTY) process.stdout.write("\x1B[?25l");
     render();
 
     const cleanup = () => {
-      if (numberTimer) clearTimeout(numberTimer);
       process.stdin.removeListener("keypress", onKeypress);
       if (process.stdin.isTTY && typeof process.stdin.setRawMode === "function") {
         process.stdin.setRawMode(false);
       }
       process.stdin.pause();
-      // Restore cursor (TTY only)
       if (IS_OUT_TTY) process.stdout.write("\x1B[?25h");
     };
 
@@ -457,141 +523,76 @@ export async function select<T extends string>(
       const name = key?.name;
       const seq = key?.sequence || str || "";
 
-      // Handle Ctrl+C — abort with the SIGINT exit code and a message so an
-      // aborted wizard is distinguishable from a completed one.
       if ((key?.ctrl && name === "c") || seq === "\x03") {
         cleanup();
         console.log(`\n  ${t.muted("Cancelled.")}`);
         process.exit(130);
       }
 
-      // Down / Next (Tab, Down arrow, j, \x1b[B)
-      if (
-        name === "down" ||
-        name === "j" ||
-        (name === "tab" && !key?.shift) ||
-        seq === "\t" ||
-        seq === "\x1B[B"
-      ) {
-        selectedIndex = (selectedIndex + 1) % items.length;
-        render();
-        return;
-      }
-
-      // Up / Prev (Shift+Tab, Up arrow, k, backtab, \x1b[Z, \x1b[A)
-      if (
-        name === "up" ||
-        name === "k" ||
-        (name === "tab" && key?.shift) ||
-        name === "backtab" ||
-        seq === "\x1B[Z" ||
-        seq === "\x1B[A"
-      ) {
-        selectedIndex = (selectedIndex - 1 + items.length) % items.length;
-        render();
-        return;
-      }
-
-      // Page Down / Page Up
-      if (name === "pagedown" || seq === "\x1B[6~") {
-        selectedIndex = Math.min(items.length - 1, selectedIndex + PAGE_LIMIT);
-        render();
-        return;
-      }
-      if (name === "pageup" || seq === "\x1B[5~") {
-        selectedIndex = Math.max(0, selectedIndex - PAGE_LIMIT);
-        render();
-        return;
-      }
-
-      // Home / End
-      if (name === "home" || seq === "\x1B[H") {
+      // Handle filtering
+      if (filterable && name && /^[a-zA-Z0-9 ]$/.test(name)) {
+        filterText += name;
         selectedIndex = 0;
         render();
         return;
       }
-      if (name === "end" || seq === "\x1B[F") {
-        selectedIndex = items.length - 1;
-        render();
-        return;
-      }
 
-      // Direct number selection for short lists (<= 9 items)
-      if (name && /^[1-9]$/.test(name) && items.length <= 9) {
-        const num = parseInt(name, 10);
-        if (num >= 1 && num <= items.length) {
-          selectedIndex = num - 1;
+      if (name === "backspace") {
+        if (filterText.length > 0) {
+          filterText = filterText.slice(0, -1);
+          selectedIndex = 0;
           render();
-          cleanup();
-          const item = items[selectedIndex];
-          resolve({
-            value: item.value,
-            index: item.isCustom ? -1 : item.isBack ? -2 : selectedIndex,
-            isBack: item.isBack,
-          });
           return;
         }
       }
 
-      // Number input to jump to item for long lists (> 9 items)
-      if (name && /^[0-9]$/.test(name) && items.length > 9) {
-        if (numberTimer) clearTimeout(numberTimer);
-        numberBuffer += name;
-        const num = parseInt(numberBuffer, 10);
-        if (num >= 1 && num <= items.length) {
-          selectedIndex = num - 1;
-          render();
+      if (name === "down" || name === "j" || (name === "tab" && !key?.shift) || seq === "\t" || seq === "\x1B[B") {
+        const filteredItems = items.filter(item => item.isHeader || item.label.toLowerCase().includes(filterText.toLowerCase()));
+        const selectableOnly = filteredItems.filter(i => !i.isHeader);
+
+        // Find actual index in filtered list
+        selectedIndex = (selectedIndex + 1) % filteredItems.length;
+        if (filteredItems[selectedIndex]?.isHeader) {
+          // Skip headers when navigating
+          selectedIndex = (selectedIndex + 1) % filteredItems.length;
         }
-        numberTimer = setTimeout(() => {
-          numberBuffer = "";
-        }, 700);
+        render();
         return;
       }
 
-      // Back navigation via Left Arrow or Backspace
-      if (
-        allowBack &&
-        (name === "left" ||
-          seq === "\x1B[D" ||
-          (name === "backspace" && numberBuffer === ""))
-      ) {
+      if (name === "up" || name === "k" || (name === "tab" && key?.shift) || name === "backtab" || seq === "\x1B[Z" || seq === "\x1B[A") {
+        const filteredItems = items.filter(item => item.isHeader || item.label.toLowerCase().includes(filterText.toLowerCase()));
+        selectedIndex = (selectedIndex - 1 + filteredItems.length) % filteredItems.length;
+        if (filteredItems[selectedIndex]?.isHeader) {
+          selectedIndex = (selectedIndex - 1 + filteredItems.length) % filteredItems.length;
+        }
+        render();
+        return;
+      }
+
+      if (name === "return" || name === "enter" || name === "space" || seq === "\r" || seq === "\n" || seq === " ") {
+        const filteredItems = items.filter(item => item.isHeader || item.label.toLowerCase().includes(filterText.toLowerCase()));
+        const item = filteredItems[selectedIndex];
+        if (item?.isHeader) return;
         cleanup();
         resolve({
-          value: (config.backLabel || "Back") as T,
-          index: -2,
-          isBack: true,
+          value: item?.value as T,
+          index: item?.isCustom ? -1 : item?.isBack ? -2 : selectedIndex,
+          isBack: item?.isBack,
         });
         return;
       }
 
-      // Confirm (Enter, Return, Space, \r, \n)
-      if (
-        name === "return" ||
-        name === "enter" ||
-        name === "space" ||
-        seq === "\r" ||
-        seq === "\n" ||
-        seq === " "
-      ) {
-        cleanup();
-        const item = items[selectedIndex];
-        resolve({
-          value: item.value,
-          index: item.isCustom ? -1 : item.isBack ? -2 : selectedIndex,
-          isBack: item.isBack,
-        });
-        return;
-      }
-
-      // Escape — if allowBack, navigate back; otherwise cancel
       if (name === "escape" || seq === "\x1B") {
+        if (filterText.length > 0) {
+          filterText = "";
+          selectedIndex = 0;
+          render();
+          return;
+        }
         cleanup();
         if (allowBack) {
-          resolve({
-            value: (config.backLabel || "Back") as T,
-            index: -2,
-            isBack: true,
-          });
+          resolve({ value: (config.backLabel || "Back") as T, index: -2, isBack: true });
           return;
         }
         console.log(`\n  ${t.muted("Cancelled.")}`);
@@ -608,8 +609,10 @@ export function kv(key: string, value: string) {
   console.log(`  ${t.muted(key.padEnd(16))} ${value}`);
 }
 
-/** Global flag: true when --json is passed anywhere in argv. */
-export const jsonMode = process.argv.includes("--json");
+/** Global flag: true when --json is passed anywhere in argv (read lazily). */
+export function isJsonMode(): boolean {
+  return process.argv.includes("--json");
+}
 
 /** Output structured JSON and exit. */
 export function outputJson(data: Record<string, unknown>): never {
@@ -634,6 +637,10 @@ export function warn(msg: string) {
 }
 
 export function error(msg: string): never {
-  console.log(`\n  ${t.error(SYM.cross)} ${msg}\n`);
+  const isModelError = msg.includes("Model is unavailable") || msg.includes("HTTP 400");
+  const hint = isModelError
+    ? `\n  ${t.muted("💡 Hint: If using a local provider, ensure the model is pulled (e.g., 'ollama pull <model>').")}`
+    : "";
+  console.log(`\n  ${t.error(SYM.cross)} ${msg}${hint}\n`);
   process.exit(1);
 }

@@ -135,4 +135,12 @@ describe("Interactive UI Selection (select)", () => {
       expect(result.index).toBe(-2);
     });
   });
+
+  describe("ANSI & Visual Width calculation", () => {
+    it("strips ANSI color codes correctly", async () => {
+      const { stripAnsi } = await import("../src/cli/ui");
+      expect(stripAnsi("\x1B[38;2;167;139;250mHello\x1B[0m")).toBe("Hello");
+      expect(stripAnsi("Plain text")).toBe("Plain text");
+    });
+  });
 });

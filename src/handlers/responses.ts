@@ -24,7 +24,17 @@ import {
 } from "../translate/stream/chat-to-responses";
 
 function createResponseId(): string {
-  return `resp_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+  // ~6 chars of Math.random is collision-prone; prefer CSPRNG entropy.
+  let suffix = "";
+  try {
+    const bytes = new Uint8Array(8);
+    globalThis.crypto.getRandomValues(bytes);
+    suffix = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  } catch {}
+  if (!suffix) {
+    suffix = Math.random().toString(36).substring(2, 14) + Math.random().toString(36).substring(2, 14);
+  }
+  return `resp_${Date.now()}_${suffix}`;
 }
 
 async function aggregateStreamToResponseParts(
@@ -49,6 +59,7 @@ function cacheTurn(
   originalModel: string,
   fullMessages: unknown[],
   usage: ResponsesApiUsage,
+  complete = true,
 ): void {
   responseCache.set(responseId, {
     responseId,
@@ -56,6 +67,7 @@ function cacheTurn(
     originalModel,
     fullMessages,
     usage,
+    complete,
   });
 }
 
@@ -89,14 +101,17 @@ export async function handleResponsesRequest(
   return wrapProxyRequest(reqId, async () => {
     const requestKey = extractApiKey(request.headers);
 
-    // Codex sends its stored OPENAI_API_KEY (sk-...) when routing through
-    // OPENAI_BASE_URL, or may send no key at all when switching to a native
-    // GPT/o-series model mid-session. In either case, substitute the proxy's
-    // own API key so the real upstream accepts the request.
-    // This is safe because the server only binds to loopback.
+    // Substitute the proxy key when Codex sends none / the OpenAI-native key;
+    // never clobber a plausibly-valid provider credential.
     let key = requestKey;
-    if (!key || (key.startsWith("sk-") && process.env.OPENAI_API_KEY)) {
-      key = process.env.PONTIS_API_KEY || process.env.OPENAI_API_KEY || requestKey;
+    const proxyConfiguredKey =
+      (typeof process !== "undefined" && process?.env?.PONTIS_API_KEY) ||
+      (typeof process !== "undefined" && process?.env?.OPENCODE_API_KEY) ||
+      null;
+    if (!key) {
+      key = proxyConfiguredKey ?? requestKey;
+    } else if (proxyConfiguredKey && key === process?.env?.OPENAI_API_KEY) {
+      key = proxyConfiguredKey;
     }
 
     const req = (await request.json()) as ResponsesApiRequest;
@@ -144,13 +159,21 @@ export async function handleResponsesRequest(
       `[${reqId}] POST /v1/responses → ${upstream} (model=${resolvedModel})`,
     );
 
-    const cachedPrevious = req.previous_response_id
+    const cachedRaw = req.previous_response_id
       ? responseCache.get(req.previous_response_id)
       : undefined;
+    // Cached history is only reusable for the same upstream model — a mid-
+    // session model switch means the stored transcript belongs elsewhere.
+    const cachedPrevious =
+      cachedRaw && cachedRaw.model === resolvedModel ? cachedRaw : undefined;
 
-    if (req.previous_response_id && !cachedPrevious) {
+    if (req.previous_response_id && !cachedRaw) {
       warnLog(
         `[${reqId}] Unknown previous_response_id=${req.previous_response_id}; relying on request input for context`,
+      );
+    } else if (cachedRaw && !cachedPrevious) {
+      warnLog(
+        `[${reqId}] previous_response_id cached under different model (${cachedRaw.model != null ? cachedRaw.model : "?"} ≠ ${resolvedModel}); using request input`,
       );
     }
 
@@ -248,6 +271,7 @@ export async function handleResponsesRequest(
     const responseId = createResponseId();
 
     if (chatReq.stream && shouldStream) {
+      // Placeholder until the stream finishes; incomplete turns are never served.
       cacheTurn(responseId, resolvedModel, originalModel, chatReq.messages, {
         input_tokens: 0,
         output_tokens: 0,
@@ -256,7 +280,7 @@ export async function handleResponsesRequest(
         total_tokens: 0,
         cache_read_input_tokens: 0,
         cache_creation_input_tokens: 0,
-      });
+      }, false);
 
       return new Response(
         streamChatToResponses(
@@ -272,6 +296,7 @@ export async function handleResponsesRequest(
               originalModel,
               [...chatReq.messages, assistantMsg],
               completeEvt.usage,
+              true,
             );
           },
         ),

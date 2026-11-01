@@ -5,6 +5,7 @@ import { CACHE_FILE, getOpenCodeApiKey } from "./config";
 import { storeOpenCodeApiKey } from "../secure-storage";
 import { getPreferences, savePreferences } from "./preferences";
 import { isFreeOpenCodeModel, registerFreeOpenCodeModels, registerOpenCodeCatalogs } from "../opencode-models";
+import { resolveDefaultModel, saveCatalogSnapshot } from "../model-defaults";
 
 const EXCLUDED_FREE_MODELS = new Set([
   "minimax-m3-free",
@@ -26,9 +27,10 @@ export async function getOpenCodeApiKeyInteractive(): Promise<string> {
     `  3. Generate and copy an API key for that Service Account`,
   );
   const key = await input("Paste your OpenCode Service Account API key", undefined, true);
+  // An empty key is valid: free-tier models need no service account at all.
   if (!key || !key.trim()) {
-    badge("error", "API key is required to use OpenCode cloud models.");
-    process.exit(1);
+    badge("muted", "No key entered — using OpenCode free tier (keyless/free models)");
+    return "";
   }
 
   const cleanKey = key.trim();
@@ -285,6 +287,7 @@ export async function fetchOpenCodeModelsGrouped(
   registerOpenCodeCatalogs(zenList, goList);
 
   if (rawCombined.length > 0) {
+    saveCatalogSnapshot("opencode", rawCombined, cats.free);
     try {
       mkdirSync(dirname(CACHE_FILE), { recursive: true });
       writeFileSync(
@@ -336,9 +339,10 @@ export async function setupOpenCodeInteractive(): Promise<{
   }
 
   let model: string;
+  const fallback = resolveDefaultModel("opencode");
   if (total === 0) {
-    model = await input("Enter model ID (e.g. gpt-5.4-mini, claude-sonnet-4-6, kimi-k2.6)", "gpt-5.4-mini");
-    if (!model) model = "gpt-5.4-mini";
+    model = await input(`Enter model ID (e.g. ${fallback}, kimi-k2.6)`, fallback);
+    if (!model) model = fallback;
   } else {
     const prefs = getPreferences();
     const activeModel = prefs.providerModels?.opencode || prefs.defaultModel;

@@ -7,29 +7,21 @@ import {
   getGoUpstream,
   getZenUpstream,
   getInferenceUpstream,
-  getEnv,
 } from "./env";
 import { extractApiKey, validateApiKey } from "./auth";
 import { InvalidApiKeyError } from "./errors";
 import { resolveOpenCodeTier, isFreeOpenCodeModel } from "./opencode-models";
+import { resolveDefaultModel, resolveVisionModel } from "./model-defaults";
 
 export const GO_UPSTREAM = getGoUpstream("https://opencode.ai/zen/go/v1");
 export const ZEN_UPSTREAM = getZenUpstream("https://opencode.ai/zen/v1");
 export const OPENCODE_INFERENCE_BASE = getInferenceUpstream("https://opencode.ai/inference");
 export const GOOGLE_DEFAULT_UPSTREAM = "https://generativelanguage.googleapis.com/v1beta/openai";
 export const DEFAULT_UPSTREAM = GO_UPSTREAM;
-export const VISION_MODEL = "qwen3.6-plus";
 
-export function getVisionModel(): string {
-  const custom = getEnv("PONTIS_VISION_MODEL");
-  if (custom) return custom;
-  if (getProvider() === "cloudflare") {
-    return "@cf/meta/llama-3.2-11b-vision-instruct";
-  }
-  if (getProvider() === "google") {
-    return "gemini-3.6-flash";
-  }
-  return VISION_MODEL;
+/** Vision-capable fallback for image-bearing requests (resolved dynamically). */
+export function getVisionModel(preferFree = false): string {
+  return resolveVisionModel(getProvider(), preferFree);
 }
 
 const API_START_PATHS = new Set(["v1", "v2"]);
@@ -69,16 +61,7 @@ export type RouteConfig = {
 export function getDefaultFreeModel(): string {
   const model = getModel();
   if (model) return model;
-  if (getProvider() === "cloudflare") {
-    return "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
-  }
-  if (getProvider() === "local") {
-    return "llama3";
-  }
-  if (getProvider() === "google") {
-    return "gemini-3.6-flash";
-  }
-  return "mimo-v2.5-free";
+  return resolveDefaultModel(getProvider());
 }
 
 export function resolveModel(model: string): string {
@@ -224,11 +207,15 @@ export interface ResolvedModel {
 }
 
 export function requestHasImages(messages: { content?: unknown }[] | undefined): boolean {
-  return (messages || []).some(
-    (msg) =>
-      Array.isArray(msg.content) &&
-      msg.content.some((part: any) => part?.type === "image"),
-  );
+  return (messages || []).some((msg) => {
+    if (!Array.isArray(msg.content)) return false;
+    return (msg.content as any[]).some(
+      (part) =>
+        part?.type === "image" ||
+        // OpenAI Chat format image parts
+        part?.type === "image_url",
+    );
+  });
 }
 
 export function resolveModelAndUpstream(
@@ -252,7 +239,8 @@ export function resolveModelAndUpstream(
   if (isOpencode || isCloudflare || isGoogle) {
     resolvedModel = resolveModel(resolvedModel);
     if (options?.hasVision) {
-      resolvedModel = getVisionModel();
+      // Snapshot picks prefer free-capable vision models when available.
+      resolvedModel = getVisionModel(isOpencode && isFreeOpenCodeModel(resolvedModel));
     }
   }
 

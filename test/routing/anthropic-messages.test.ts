@@ -301,7 +301,7 @@ describe('POST /v1/messages — Anthropic endpoint', () => {
     });
 
     await worker.fetch(request);
-    expect(capturedBody!.model).toBe('qwen3.6-plus');
+    expect(capturedBody!.model).toBe('nemotron-3.5-super-vl-free');
   });
 
   it('respects PONTIS_UPSTREAM_URL and PONTIS_UPSTREAM_FORMAT env vars and bypasses model remapping/key validation', async () => {
@@ -346,7 +346,7 @@ describe('POST /v1/messages — Anthropic endpoint', () => {
   });
 
   it('remaps GPT models to default free model under OpenCode upstream but preserves them under local upstream', async () => {
-    // 1. OpenCode upstream (remaps gpt to mimo-v2.5-free)
+    // 1. OpenCode upstream (remaps gpt to the current default free model)
     let capturedBody: CapturedRequestBody | null = null;
     vi.spyOn(globalThis, 'fetch').mockImplementation(
       async (_url, init?: RequestInit) => {
@@ -368,7 +368,7 @@ describe('POST /v1/messages — Anthropic endpoint', () => {
     });
 
     await worker.fetch(request);
-    expect(capturedBody!.model).toBe('mimo-v2.5-free');
+    expect(capturedBody!.model).toBe('glm-5.3-flash-free');
 
     // Restore mock for second run
     vi.restoreAllMocks();

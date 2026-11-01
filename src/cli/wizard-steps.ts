@@ -26,7 +26,6 @@ import {
   getLocalApiKey,
   GOOGLE_DEFAULT_UPSTREAM,
   getProviderDisplayName,
-  normalizeProvider,
 } from "./config";
 import { storeGoogleApiKey, storeOpenCodeApiKey, storeCloudflareApiToken } from "../secure-storage";
 import { writeFileSync } from "node:fs";
@@ -35,18 +34,17 @@ import { redactKey } from "../redact";
 import {
   fetchOpenCodeModelsGrouped,
 } from "./provider-opencode";
+import { staticDefaultModel, saveCatalogSnapshot } from "../model-defaults";
 import {
   fetchCloudflareModels,
   categorizeCloudflareModels,
   KNOWN_CLOUDFLARE_MODELS,
-  DEFAULT_CLOUDFLARE_MODEL,
 } from "./provider-cloudflare";
 import {
   fetchLocalModels,
   fetchOllamaRegistryModels,
   categorizeLocalModels,
   KNOWN_OLLAMA_MODELS,
-  DEFAULT_LOCAL_MODEL,
   LOCAL_ENGINES,
   detectRunningLocalEngine,
 } from "./provider-local";
@@ -65,6 +63,99 @@ export interface ProviderCategoryMap {
   frontier: string[];
   chinese: string[];
   others: string[];
+}
+
+const CATEGORY_TAGS = {
+  free: "[Free]",
+  frontier: "[Paid]",
+  chinese: "[Chinese]",
+  others: "[Others]",
+} as const;
+
+/** Flat, tag-prefixed rendering of grouped models (free first). */
+export function flattenGroups(groups: ProviderCategoryMap): {
+  label: string;
+  model: string;
+  category: keyof ProviderCategoryMap;
+}[] {
+  const out: { label: string; model: string; category: keyof ProviderCategoryMap }[] = [];
+  for (const key of ["free", "frontier", "chinese", "others"] as const) {
+    for (const model of groups[key]) {
+      out.push({ label: `${CATEGORY_TAGS[key]} ${model}`, model, category: key });
+    }
+  }
+  return out;
+}
+
+// Warm the zero-setup default provider while the wizard renders its first prompt.
+let opencodeGroupsLoad: Promise<ProviderCategoryMap> | null = null;
+
+export function startModelPrefetch(apiKey = ""): Promise<ProviderCategoryMap> {
+  if (!opencodeGroupsLoad) {
+    opencodeGroupsLoad = fetchOpenCodeModelsGrouped(apiKey)
+      .then((g) => {
+        // Learned defaults: discovery results feed the catalog snapshot.
+        const all = [...g.free, ...g.frontier, ...g.chinese, ...g.others];
+        if (all.length > 0) saveCatalogSnapshot("opencode", all, g.free);
+        return { free: g.free, frontier: g.frontier, chinese: g.chinese, others: g.others };
+      })
+      .catch(() => ({ free: [], frontier: [], chinese: [], others: [] }));
+  }
+  return opencodeGroupsLoad;
+}
+
+async function fetchProviderGroups(
+  provider: ProviderType,
+  ctx: { apiKey?: string; accountId?: string; upstreamUrl?: string },
+): Promise<ProviderCategoryMap> {
+  if (provider === "opencode") return startModelPrefetch(ctx.apiKey);
+  if (provider === "cloudflare") {
+    const raw = await fetchCloudflareModels(ctx.accountId || "", ctx.apiKey || "");
+    const list = raw.length > 0 ? raw : [...KNOWN_CLOUDFLARE_MODELS];
+    const groups = categorizeCloudflareModels(list);
+    saveCatalogSnapshot(provider, list, groups.free);
+    return groups;
+  }
+  if (provider === "local") {
+    const raw = await fetchLocalModels(
+      ctx.upstreamUrl || "http://localhost:11434/v1",
+      ctx.apiKey || "",
+    );
+    const models = raw.length > 0 ? raw : await fetchOllamaRegistryModels();
+    const list = models.length > 0 ? models : [...KNOWN_OLLAMA_MODELS];
+    const groups = categorizeLocalModels(list);
+    saveCatalogSnapshot(provider, list, groups.free);
+    return groups;
+  }
+  const raw = await fetchGoogleModels(ctx.apiKey || "");
+  const list = raw.length > 0 ? raw : GOOGLE_DEFAULT_MODELS;
+  const groups: ProviderCategoryMap = {
+    free: list.filter((m) => m.includes("flash") || m.includes("gemma")),
+    frontier: list.filter((m) => m.includes("pro") || m.includes("thinking")),
+    chinese: [],
+    others: list,
+  };
+  if (groups.free.length === 0) groups.free = [...list];
+  if (groups.frontier.length === 0) groups.frontier = [...list];
+  saveCatalogSnapshot(provider, list, groups.free);
+  return groups;
+}
+
+/** Provider change or new pick invalidates credentials/model state. */
+function freshModelPatch(
+  provider: ProviderType,
+  opts: { model?: string; category?: keyof ProviderCategoryMap; keepApiKey?: string },
+): Partial<WizardContext> {
+  return {
+    provider,
+    model: opts.model,
+    category: opts.category,
+    availableModels: undefined,
+    apiKey: opts.keepApiKey,
+    upstreamUrl: undefined,
+    accountId: undefined,
+    gatewayId: undefined,
+  };
 }
 
 export function createWizardSteps(): WizardStepDefinition[] {
@@ -111,62 +202,185 @@ export function createWizardSteps(): WizardStepDefinition[] {
       },
     },
 
-    // 2. Provider Selection
+    // 2. Quick Start — one flattened picker covers provider + category + model.
     {
-      id: "provider",
-      title: "Select Provider",
-      canSkip: (ctx) => Boolean(ctx.env.provider && normalizeProvider(ctx.env.provider)),
+      id: "quickstart",
+      title: "Model & Provider",
+      canSkip: (ctx) => Boolean(ctx.model && ctx.provider) && !ctx.editing,
       run: async (ctx): Promise<StepAction> => {
-        const detectedLocal = await detectRunningLocalEngine();
-        const localDesc = detectedLocal
-          ? `Local AI (${detectedLocal.name} running on ${detectedLocal.url})`
-          : "Local AI (Ollama, LM Studio, Llama.cpp)";
+        const shownProvider =
+          ctx.provider && ctx.provider !== "opencode" ? ctx.provider : null;
 
-        const providers: ProviderType[] = ["google", "opencode", "local", "cloudflare"];
-        const items = [
-          `${t.primary("Google (Gemini)".padEnd(18))} ${t.muted("Free Gemini & Gemma models (AI Studio key)")}`,
-          `${t.primary("OpenCode".padEnd(18))} ${t.muted("Free cloud models (Zen/Go) — Zero setup")}`,
-          `${t.primary("Local".padEnd(18))} ${t.muted(localDesc)}`,
-          `${t.primary("Cloudflare".padEnd(18))} ${t.muted("Workers AI via AI Gateway")}`,
-        ];
+        type Item =
+          | { kind: "opencode"; model: string; category: keyof ProviderCategoryMap; label: string }
+          | { kind: "google" | "local" | "cloudflare"; label: string };
+        let items: Item[] = [];
+        if (shownProvider) {
+          const groups = await fetchProviderGroups(shownProvider, ctx);
+          items = flattenGroups(groups).map((f) => ({ kind: "opencode" as const, ...f }));
+        } else {
+          const groups = await startModelPrefetch(ctx.apiKey);
 
-        let defaultIdx = 1;
-        const active = ctx.provider || ctx.lastUsed?.provider;
-        if (active) {
-          const idx = providers.indexOf(active);
-          if (idx >= 0) defaultIdx = idx;
+          // Recommended/Featured Models
+          const featuredItems: Item[] = [
+            { kind: "opencode" as const, model: groups.free[0] || "", category: "free" as const, label: `${CATEGORY_TAGS.free} ${groups.free[0] || "Default Free Model"}` },
+            { kind: "opencode" as const, model: groups.frontier[0] || "", category: "frontier" as const, label: `${CATEGORY_TAGS.frontier} ${groups.frontier[0] || "Default Frontier Model"}` },
+          ].filter(i => i.model);
+
+          const otherProviders: Item[] = [
+            { kind: "google", label: `${t.primary("[Google]")} Gemini — needs free AI Studio key` },
+            { kind: "local", label: `${t.primary("[Local]")} Local engine — Ollama / LM Studio / Llama.cpp` },
+            { kind: "cloudflare", label: `${t.primary("[Cloudflare]")} Workers AI via AI Gateway` },
+          ];
+
+          const paidItems: Item[] = (["frontier", "chinese", "others"] as const).flatMap((key) =>
+            groups[key].map((model) => ({
+              kind: "opencode" as const,
+              model,
+              category: key,
+              label: `${CATEGORY_TAGS[key]} ${model}`,
+            }))
+          );
+
+          // Structure the list with headers
+          // Note: We pass these as strings to the current `select` implementation,
+          // but the new `select` in ui.ts supports SelectItem objects.
+          // We will cast them to a compatible type.
+          items = [
+            ...featuredItems,
+            ...otherProviders,
+            ...paidItems,
+          ] as any;
         }
 
-        const res = await select("Choose your AI provider", items, {
-          allowCustom: false,
+        let defaultIndex = 0;
+        if (ctx.lastUsed?.provider === (shownProvider || "opencode") && ctx.lastUsed.model) {
+          const found = items.findIndex(
+            (i) => i.kind === "opencode" && i.model === ctx.lastUsed!.model,
+          );
+          if (found >= 0) defaultIndex = found;
+        }
+
+        // Using the new filterable select
+        const res = await select("Pick a model (type to filter)", items, {
+          allowCustom: true,
           allowBack: true,
-          defaultIndex: defaultIdx,
+          backLabel: "← Back",
+          defaultIndex,
+          customLabel: "Custom model ID (enter manually)",
+          filterable: true,
         });
 
-        if (res.isBack) {
-          return { type: "back" };
+        if (res.isBack) return { type: "back" };
+
+        if (res.index === -1) {
+          const custom = await input(
+            "Enter custom model ID",
+            ctx.model || staticDefaultModel("opencode"),
+            false,
+            true,
+          );
+          if (custom === "__BACK__") return { type: "back" };
+          const model = custom.trim() || staticDefaultModel("opencode");
+
+          // Instead of guessing, let the user confirm the provider for custom models.
+          // This prevents routing a Local/Ollama model to OpenCode by default.
+          const providerOptions = [
+            `${t.primary("OpenCode")}`,
+            `${t.primary("Local")}`,
+            `${t.primary("Google")}`,
+            `${t.primary("Cloudflare")}`,
+          ];
+          const providerRes = await select(
+            `Which provider is "${model}" hosted on?`,
+            providerOptions,
+            { allowCustom: false, allowBack: true, backLabel: "← Back to model ID" }
+          );
+
+          if (providerRes.isBack) return { type: "back" };
+
+          const providerMap: Record<number, ProviderType> = {
+            0: "opencode",
+            1: "local",
+            2: "google",
+            3: "cloudflare",
+          };
+          const provider = providerMap[providerRes.index];
+
+          if (provider === "local") {
+            const spin = createSpinner(`Verifying local model ${model}...`);
+            try {
+              const upstream = ctx.upstreamUrl || "http://localhost:11434/v1";
+              const res = await fetch(`${upstream}/models`);
+              if (!res.ok) throw new Error("Upstream unavailable");
+              const json: any = await res.json();
+              const exists = json.data?.some((m: any) => m.id === model) ||
+                              (await fetch(`${upstream.replace('/v1', '')}/api/tags`))
+                              .then(async r => {
+                                const d: any = await r.json();
+                                return d.models?.some((m: any) => m.name === model);
+                              });
+
+              if (!exists) {
+                spin.stop({ type: "error", text: `Model ${model} not found on local engine.` });
+                badge("warning", `Hint: Run 'ollama pull ${model}' to install it.`);
+                return { type: "back" };
+              }
+              spin.stop({ type: "success", text: "Model verified" });
+            } catch {
+              spin.stop({ type: "warning", text: "Could not verify model locally — proceeding anyway" });
+            }
+          }
+
+          return {
+            type: "next",
+            patch: freshModelPatch(provider, {
+              model,
+              keepApiKey: ctx.apiKey,
+            }),
+          };
         }
 
-        const selected = providers[res.index] || "opencode";
-        const patch: Partial<WizardContext> = { provider: selected };
+        const item = items[res.index];
+        if (!item) return { type: "next", patch: freshModelPatch(shownProvider || "opencode", {}) };
 
-        // If provider changed, reset model and category
-        if (selected !== ctx.provider) {
-          patch.category = undefined;
-          patch.model = undefined;
-          patch.availableModels = undefined;
-          patch.apiKey = undefined;
-          patch.upstreamUrl = undefined;
+        if (item.kind === "opencode") {
+          return {
+            type: "next",
+            patch: freshModelPatch(shownProvider || "opencode", {
+              model: item.model,
+              category: item.category,
+              keepApiKey: ctx.apiKey,
+            }),
+          };
         }
 
-        return { type: "next", patch };
+        return { type: "next", patch: freshModelPatch(item.kind, {}) };
       },
     },
 
-    // 3. Credentials & Connection Setup
+    // 3. Credentials — skipped entirely when a usable key/config already exists.
     {
       id: "credentials",
       title: "Authentication",
+      canSkip: (ctx) => {
+        const provider = ctx.provider || "opencode";
+        if (provider === "local") return !ctx.editing;
+        if (provider === "opencode") {
+          // Free tier needs no key; a saved key applies silently.
+          if (ctx.apiKey) return !ctx.editing;
+          return (
+            ctx.category !== "frontier" && ctx.category !== "chinese" && !ctx.editing
+          );
+        }
+        if (provider === "google") {
+          const saved =
+            process.env.GOOGLE_API_KEY || process.env.GEMINI_API_KEY || getGoogleAuthToken();
+          return Boolean(saved) && !ctx.editing;
+        }
+        const cf = getCloudflareConfigSaved();
+        return Boolean(cf.apiToken && cf.accountId) && !ctx.editing;
+      },
       run: async (ctx): Promise<StepAction> => {
         const provider = ctx.provider || "opencode";
 
@@ -438,123 +652,28 @@ export function createWizardSteps(): WizardStepDefinition[] {
       },
     },
 
-    // 4. Model Category Selection (Uniform 4 Categories)
-    {
-      id: "category",
-      title: "Model Category",
-      canSkip: (ctx) => Boolean(ctx.env.model),
-      run: async (ctx): Promise<StepAction> => {
-        const provider = ctx.provider || "opencode";
-        const spin = createSpinner(`Loading models for ${getProviderDisplayName(provider)}...`);
-
-        let groups: ProviderCategoryMap;
-
-        if (provider === "opencode") {
-          const ocGroups = await fetchOpenCodeModelsGrouped(ctx.apiKey || "");
-          groups = {
-            free: ocGroups.free,
-            frontier: ocGroups.frontier,
-            chinese: ocGroups.chinese,
-            others: ocGroups.others,
-          };
-        } else if (provider === "cloudflare") {
-          const raw = await fetchCloudflareModels(ctx.accountId || "", ctx.apiKey || "");
-          const list = raw.length > 0 ? raw : [...KNOWN_CLOUDFLARE_MODELS];
-          const cfGroups = categorizeCloudflareModels(list);
-          groups = {
-            free: cfGroups.free,
-            frontier: cfGroups.frontier,
-            chinese: cfGroups.chinese,
-            others: cfGroups.others,
-          };
-        } else if (provider === "local") {
-          const raw = await fetchLocalModels(ctx.upstreamUrl || "http://localhost:11434/v1", ctx.apiKey || "");
-          const models = raw.length > 0 ? raw : await fetchOllamaRegistryModels();
-          const list = models.length > 0 ? models : [...KNOWN_OLLAMA_MODELS];
-          const locGroups = categorizeLocalModels(list);
-          groups = {
-            free: locGroups.free,
-            frontier: locGroups.frontier,
-            chinese: locGroups.chinese,
-            others: locGroups.others,
-          };
-        } else {
-          // Google
-          const raw = await fetchGoogleModels(ctx.apiKey || "");
-          const list = raw.length > 0 ? raw : GOOGLE_DEFAULT_MODELS;
-          groups = {
-            free: list.filter((m) => m.includes("flash") || m.includes("gemma")),
-            frontier: list.filter((m) => m.includes("pro") || m.includes("thinking")),
-            chinese: [],
-            others: list,
-          };
-          if (groups.free.length === 0) groups.free = [...list];
-          if (groups.frontier.length === 0) groups.frontier = [...list];
-        }
-
-        spin.stop({ type: "success", text: "Models ready" });
-
-        const catDefs: {
-          id: "free" | "frontier" | "chinese" | "others";
-          name: string;
-          hint: string;
-          models: string[];
-        }[] = [
-          { id: "free", name: "Free", hint: "Zero token cost / included tier", models: groups.free },
-          { id: "frontier", name: "Frontier", hint: "Flagship reasoning & high-parameter", models: groups.frontier },
-          { id: "chinese", name: "Chinese", hint: "Qwen, DeepSeek, Kimi, MiniMax, GLM", models: groups.chinese },
-          { id: "others", name: "Others", hint: "Meta, Google, Mistral, Microsoft", models: groups.others },
-        ];
-        const validCatDefs = catDefs.filter((c) => c.models.length > 0);
-
-        const options = validCatDefs.map(
-          (c) =>
-            `${t.primary(c.name.padEnd(12))} ${t.muted(`${c.models.length} model${c.models.length === 1 ? "" : "s"}`)} · ${t.dim(c.hint)}`,
-        );
-
-        let defaultIdx = 0;
-        if (ctx.category) {
-          const found = validCatDefs.findIndex((c) => c.id === ctx.category);
-          if (found >= 0) defaultIdx = found;
-        }
-
-        const res = await select("Pick model category", options, {
-          allowCustom: false,
-          allowBack: true,
-          backLabel: "← Back to Authentication",
-          defaultIndex: defaultIdx,
-        });
-
-        if (res.isBack) {
-          return { type: "back" };
-        }
-
-        const chosen = validCatDefs[res.index];
-        return {
-          type: "next",
-          patch: {
-            category: chosen.id,
-            availableModels: chosen.models,
-          },
-        };
-      },
-    },
-
-    // 5. Model Selection
+    // 4. Model Selection (doorway providers, or custom model IDs)
     {
       id: "model",
       title: "Model Selection",
-      canSkip: (ctx) => Boolean(ctx.env.model),
+      canSkip: (ctx) => Boolean(ctx.model) && !ctx.editing,
       run: async (ctx): Promise<StepAction> => {
-        const models = ctx.availableModels || [];
-        const fallbackDefault =
-          ctx.provider === "cloudflare"
-            ? DEFAULT_CLOUDFLARE_MODEL
-            : ctx.provider === "local"
-              ? DEFAULT_LOCAL_MODEL
-              : ctx.provider === "google"
-                ? "gemini-2.5-flash"
-                : "mimo-v2.5-free";
+        const provider = ctx.provider || "opencode";
+        let models = ctx.availableModels || [];
+        if (models.length === 0) {
+          const spin = createSpinner(`Loading models for ${getProviderDisplayName(provider)}...`);
+          try {
+            models = flattenGroups(await fetchProviderGroups(provider, ctx)).map((m) => m.model);
+            spin.stop(
+              models.length > 0
+                ? { type: "success", text: `${models.length} models available` }
+                : { type: "warning", text: "No models returned — enter a model ID" },
+            );
+          } catch {
+            spin.stop({ type: "warning", text: "Could not load models — enter a model ID" });
+          }
+        }
+        const fallbackDefault = staticDefaultModel(ctx.provider);
 
         if (models.length === 0) {
           const manual = await input("Enter Model ID", ctx.model || fallbackDefault, false, true);
@@ -568,10 +687,10 @@ export function createWizardSteps(): WizardStepDefinition[] {
           if (found >= 0) defaultIdx = found;
         }
 
-        const res = await select(`Pick a ${ctx.category || ""} model`, models, {
+        const res = await select("Pick a model", models, {
           allowCustom: true,
           allowBack: true,
-          backLabel: "← Back to Category Selection",
+          backLabel: "← Back",
           defaultIndex: defaultIdx,
           customLabel: "Custom model ID (enter manually)",
         });
@@ -595,7 +714,7 @@ export function createWizardSteps(): WizardStepDefinition[] {
     {
       id: "client",
       title: "Coding Agent Client",
-      canSkip: (ctx) => Boolean(ctx.env.clientCmd),
+      canSkip: (ctx) => Boolean(ctx.env.clientCmd) && !ctx.editing,
       run: async (ctx): Promise<StepAction> => {
         const clientStatus = checkAll();
         const prefs = getPreferences();
@@ -605,7 +724,7 @@ export function createWizardSteps(): WizardStepDefinition[] {
           { id: "hermes", name: "Hermes Agent", desc: "Autonomous AI agent by Nous Research" },
           { id: "opencode", name: "OpenCode", desc: "Open-source coding agent (opencode.ai)" },
           { id: "pi", name: "Pi", desc: "The Pi coding agent (pi.dev)" },
-          { id: "server", name: "Server", desc: "Run proxy server only (no client launcher)" },
+          { id: "server", name: "Server", desc: "Run proxy server only (no client)" },
         ];
 
         let defaultIdx = 0;
@@ -653,10 +772,12 @@ export function createWizardSteps(): WizardStepDefinition[] {
       },
     },
 
-    // 7. Launch Pre-flight Review
+    // 6. Launch Review — opt-in only (--review or after an edit jump); the
+    // default path launches straight from the client step to save a prompt.
     {
       id: "review",
       title: "Launch Review",
+      canSkip: (ctx) => !ctx.editing && !process.argv.includes("--review"),
       run: async (ctx): Promise<StepAction> => {
         section("Launch Configuration Review");
         kv("Provider", t.primary(getProviderDisplayName(ctx.provider)));
@@ -668,8 +789,7 @@ export function createWizardSteps(): WizardStepDefinition[] {
 
         const actions = [
           `🚀 ${t.bold("Launch Now")} (Start proxy & launch ${ctx.client || "client"})`,
-          `✏️  Change Model or Category`,
-          `🔄  Change AI Provider`,
+          `✏️  Change Model or Provider`,
           `💻  Change Coding Agent Client`,
         ];
 
@@ -688,11 +808,9 @@ export function createWizardSteps(): WizardStepDefinition[] {
           case 0:
             return { type: "next" };
           case 1:
-            return { type: "jump", stepId: "category" };
+            return { type: "jump", stepId: "quickstart", patch: { editing: true } };
           case 2:
-            return { type: "jump", stepId: "provider" };
-          case 3:
-            return { type: "jump", stepId: "client" };
+            return { type: "jump", stepId: "client", patch: { editing: true } };
           default:
             return { type: "next" };
         }

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { ResponsesCache } from "../../src/responses-cache";
 import { emptyResponsesUsage } from "../helpers";
 
@@ -129,5 +129,59 @@ describe("ResponsesCache", () => {
       usage: emptyResponsesUsage(),
     });
     expect(cache.size).toBe(1);
+  });
+});
+
+describe("ResponsesCache byte caps", () => {
+  const originalEntry = process.env.PONTIS_CACHE_MAX_ENTRY_BYTES;
+  const originalTotal = process.env.PONTIS_CACHE_MAX_BYTES;
+
+  afterEach(() => {
+    if (originalEntry === undefined) delete process.env.PONTIS_CACHE_MAX_ENTRY_BYTES;
+    else process.env.PONTIS_CACHE_MAX_ENTRY_BYTES = originalEntry;
+    if (originalTotal === undefined) delete process.env.PONTIS_CACHE_MAX_BYTES;
+    else process.env.PONTIS_CACHE_MAX_BYTES = originalTotal;
+  });
+
+  it("skips entries over the per-entry byte cap", () => {
+    process.env.PONTIS_CACHE_MAX_ENTRY_BYTES = "65536";
+    const cache = new ResponsesCache(10);
+    // ~40k chars → ~80k estimated bytes, above the 64k entry cap.
+    cache.set("big", {
+      responseId: "big",
+      model: "test",
+      originalModel: "test",
+      fullMessages: ["x".repeat(40000)],
+      usage: emptyResponsesUsage(),
+    });
+    expect(cache.size).toBe(0);
+    expect(cache.get("big")).toBeUndefined();
+    cache.set("small", {
+      responseId: "small",
+      model: "test",
+      originalModel: "test",
+      fullMessages: [],
+      usage: emptyResponsesUsage(),
+    });
+    expect(cache.size).toBe(1);
+  });
+
+  it("evicts oldest entries when the total byte budget is exceeded", () => {
+    process.env.PONTIS_CACHE_MAX_BYTES = "100000";
+    const cache = new ResponsesCache(50);
+    // ~20k chars → ~40k estimated bytes each; the third exceeds the budget.
+    for (let i = 1; i <= 3; i++) {
+      cache.set(`r${i}`, {
+        responseId: `r${i}`,
+        model: "test",
+        originalModel: "test",
+        fullMessages: ["y".repeat(20000)],
+        usage: emptyResponsesUsage(),
+      });
+    }
+    expect(cache.size).toBe(2);
+    expect(cache.get("r1")).toBeUndefined();
+    expect(cache.get("r2")).toBeDefined();
+    expect(cache.get("r3")).toBeDefined();
   });
 });

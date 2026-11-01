@@ -5,9 +5,8 @@ import type { PontisEnv } from "./config";
 
 export type WizardStepId =
   | "resume"
-  | "provider"
+  | "quickstart"
   | "credentials"
-  | "category"
   | "model"
   | "client"
   | "review";
@@ -32,6 +31,8 @@ export interface WizardContext {
   availableModels?: string[];
   lastUsed?: { client?: string; provider?: ProviderType; model?: string };
   launchDirectly?: boolean;
+  /** Set when the review step re-opens an earlier step for editing. */
+  editing?: boolean;
 }
 
 export interface WizardStepDefinition {
@@ -72,21 +73,31 @@ export class WizardStateMachine {
   }
 
   renderBreadcrumbs(currentId: WizardStepId) {
-    const visibleSteps = this.stepOrder.filter((id) => id !== "resume");
-    const currentIdx = (visibleSteps as WizardStepId[]).indexOf(currentId);
+    const historySet = new Set(this.history);
+    // Include completed steps from history, the current step, and future runnable steps.
+    const runnable = this.stepOrder.filter(
+      (id) =>
+        id !== "resume" &&
+        (id === currentId ||
+          historySet.has(id) ||
+          !this.steps.get(id)?.canSkip?.(this.context)),
+    );
+    const currentIdx = runnable.indexOf(currentId);
     if (currentIdx < 0) return;
 
-    const total = visibleSteps.length;
+    const total = runnable.length;
     const stepNum = currentIdx + 1;
 
     const formatLabel = (id: WizardStepId): string => {
       switch (id) {
-        case "provider":
-          return this.context.provider ? `Provider: ${this.context.provider}` : "Provider";
+        case "quickstart":
+          return this.context.model
+            ? `Model: ${this.context.model}`
+            : this.context.provider
+              ? `Provider: ${this.context.provider}`
+              : "Quick Start";
         case "credentials":
           return "Auth";
-        case "category":
-          return this.context.category ? `Category: ${this.context.category}` : "Category";
         case "model":
           return this.context.model ? `Model: ${this.context.model}` : "Model";
         case "client":
@@ -98,7 +109,7 @@ export class WizardStateMachine {
       }
     };
 
-    const breadcrumbs = visibleSteps
+    const breadcrumbs = runnable
       .map((id, i) => {
         const text = formatLabel(id);
         if (i < currentIdx) {
@@ -139,7 +150,14 @@ export class WizardStateMachine {
           if (action.patch) {
             Object.assign(this.context, action.patch);
           }
+          if (this.context.editing && !action.patch?.editing) {
+            delete this.context.editing;
+          }
           this.history.push(currentId);
+          // Resume's "launch last session" shortcut bypasses remaining steps.
+          if (this.context.launchDirectly && currentId === "resume") {
+            return this.context;
+          }
           currentId = this.getNextStepId(currentId);
           break;
 
@@ -148,6 +166,7 @@ export class WizardStateMachine {
           if (!prev) {
             return null; // Exited at first step
           }
+          this.context.editing = true;
           currentId = prev;
           break;
         }
@@ -156,7 +175,12 @@ export class WizardStateMachine {
           if (action.patch) {
             Object.assign(this.context, action.patch);
           }
-          this.history.push(currentId);
+          const jumpIdx = this.history.indexOf(action.stepId);
+          if (jumpIdx >= 0) {
+            this.history.splice(jumpIdx);
+          } else {
+            this.history.push(currentId);
+          }
           currentId = action.stepId;
           break;
 

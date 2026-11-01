@@ -4,12 +4,21 @@ export function hashSystemPrompt(system: string | string[] | { text: string; [ke
     ? system
     : system.map((s) => typeof s === 'string' ? s : (s.text || '')).join('\n');
   if (!text.trim()) return null;
-  let hash = 5381;
+  // Two independent 32-bit FNV-style lanes form a 64-bit digest; djb2 alone
+  // collides trivially (concatenated strings produced identical keys).
+  let h1 = 0x811c9dc5;
+  let h2 = 0x811c9dc5 ^ 0x9e3779b9;
   for (let i = 0; i < text.length; i++) {
-    hash = ((hash << 5) + hash) + text.charCodeAt(i);
-    hash = hash & hash; // 32-bit
+    const c = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ Math.imul(c, 0x85ebca6b), 0x27d4eb2f) >>> 0;
   }
-  return 'cache-' + Math.abs(hash).toString(36);
+  return (
+    'cache-' +
+    h1.toString(36).padStart(6, '0') +
+    '.' +
+    h2.toString(36).padStart(6, '0')
+  );
 }
 
 interface MessageBlock {

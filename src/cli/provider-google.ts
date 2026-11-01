@@ -2,16 +2,18 @@ import { select, input, inputRequired, createSpinner, badge, t } from "./ui";
 import { getGoogleApiKey, getGoogleAuthToken, GOOGLE_DEFAULT_UPSTREAM } from "./config";
 import { storeGoogleApiKey } from "../secure-storage";
 import { getPreferences, savePreferences } from "./preferences";
+import { resolveDefaultModel, saveCatalogSnapshot } from "../model-defaults";
 
 export const GOOGLE_DEFAULT_MODELS = [
-  "gemini-2.5-flash",
+  "gemini-3.8-flash",
+  "gemini-3.8-pro",
+  "gemini-3.7-flash",
+  "gemini-3.7-pro",
+  "gemini-3.6-flash",
+  "gemini-3.5-flash",
   "gemini-2.5-pro",
-  "gemini-2.0-flash",
-  "gemini-2.0-flash-thinking-exp-01-21",
-  "gemini-1.5-pro",
-  "gemini-1.5-flash",
+  "gemini-2.5-flash",
   "gemma-2-27b-it",
-  "gemma-2-9b-it",
 ];
 
 /**
@@ -56,7 +58,15 @@ export async function fetchGoogleModels(apiKey: string): Promise<string[]> {
       .map((m: any) => m.name ? m.name.replace(/^models\//, "") : "")
       .filter((name: string) => name && (name.startsWith("gemini-") || name.startsWith("gemma-")));
 
-    return discovered.length > 0 ? discovered : GOOGLE_DEFAULT_MODELS;
+    if (discovered.length > 0) {
+      saveCatalogSnapshot(
+        "google",
+        discovered,
+        discovered.filter((m: string) => m.includes("flash") || m.includes("gemma")),
+      );
+      return discovered;
+    }
+    return GOOGLE_DEFAULT_MODELS;
   } catch {
     return GOOGLE_DEFAULT_MODELS;
   }
@@ -90,9 +100,10 @@ export async function setupGoogleInteractive(): Promise<{
   );
 
   let model: string;
+  const fallback = resolveDefaultModel("google");
   if (models.length === 0) {
-    model = await input("Enter model ID (e.g. gemini-2.5-flash)", "gemini-2.5-flash");
-    if (!model) model = "gemini-2.5-flash";
+    model = await input(`Enter model ID (e.g. ${fallback})`, fallback);
+    if (!model) model = fallback;
   } else {
     const prefs = getPreferences();
     const activeModel = prefs.providerModels?.google || prefs.defaultModel;

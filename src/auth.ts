@@ -19,7 +19,8 @@ export function extractApiKey(headers: Headers | Record<string, string | null>):
 
   const auth = get("authorization");
   if (auth) {
-    return auth.replace(/^bearer\s+/i, "").trim() || null;
+    // Strip any Authorization scheme so handlers never re-wrap "Basic x" as Bearer.
+    return auth.replace(/^(?:bearer|basic)\s+/i, "").trim() || null;
   }
 
   const googApiKey = get("x-goog-api-key");

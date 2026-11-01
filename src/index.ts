@@ -220,10 +220,18 @@ async function handleChatCompletions(
 ): Promise<Response> {
   return wrapProxyRequest(reqId, async () => {
     const req = (await request.json()) as OpenAIRequest;
+    const originalModel = req.model || "gpt-5.4-mini";
+    // Modern SDKs send `max_completion_tokens`; normalize to `max_tokens`.
+    const maxCompletion = (req as any).max_completion_tokens;
+    if (maxCompletion !== undefined && req.max_tokens === undefined) {
+      req.max_tokens = maxCompletion as number;
+    }
+    delete (req as any).max_completion_tokens;
     const { model: resolvedModel, upstream, authErr } = resolveModelAndUpstream(
       request,
       route.upstream,
       req.model || "gpt-5.4-mini",
+      { hasVision: requestHasImages(req.messages) },
     );
     if (authErr) return authErrorResponse(authErr);
     req.model = resolvedModel;
@@ -242,13 +250,13 @@ async function handleChatCompletions(
         return new Response(
           streamAnthropicToOpenAI(
             (res.body || new ReadableStream()) as ReadableStream<Uint8Array>,
-            anthReq.model,
+            originalModel,
           ),
           { headers: SSE_HEADERS },
         );
       }
       return jsonResponse(
-        toOpenAIResponse((await res.json()) as AnthropicResponse, anthReq.model),
+        toOpenAIResponse((await res.json()) as AnthropicResponse, originalModel),
       );
     }
 
@@ -327,7 +335,7 @@ async function handleChatCompletions(
   });
 }
 
-/** POST /v1/completions — Legacy completions → chat / Anthropic / passthrough */
+/** POST /v1/completions — Text completions → chat / Anthropic / passthrough */
 async function handleV1Completions(
   reqId: string,
   request: Request,
@@ -337,6 +345,13 @@ async function handleV1Completions(
 ): Promise<Response> {
   return wrapProxyRequest(reqId, async () => {
     const req = (await request.json()) as OpenAICompletionRequest;
+    const originalModel = req.model || "gpt-5.4-mini";
+    // Modern SDKs send `max_completion_tokens`; normalize to `max_tokens`.
+    const maxCompletion = (req as any).max_completion_tokens;
+    if (maxCompletion !== undefined && req.max_tokens === undefined) {
+      req.max_tokens = maxCompletion as number;
+    }
+    delete (req as any).max_completion_tokens;
     const { model: resolvedModel, upstream, authErr } = resolveModelAndUpstream(
       request,
       route.upstream,
@@ -371,7 +386,7 @@ async function handleV1Completions(
                   (res.body || new ReadableStream()) as ReadableStream<Uint8Array>,
                   resolvedModel,
                 ),
-                req.model,
+                originalModel,
               ),
               { headers: SSE_HEADERS },
             );
@@ -385,14 +400,14 @@ async function handleV1Completions(
                 ),
                 resolvedModel,
               ),
-              req.model,
+              originalModel,
             ),
           );
         }
         return jsonResponse(
           formatOpenAIChatToOpenAICompletion(
             responsesJsonToChat(await res.json(), resolvedModel),
-            req.model,
+            originalModel,
           ),
         );
       }
@@ -410,7 +425,7 @@ async function handleV1Completions(
         return new Response(
           streamOpenAIChatToOpenAICompletion(
             (res.body || new ReadableStream()) as ReadableStream<Uint8Array>,
-            req.model,
+            originalModel,
           ),
           { headers: SSE_HEADERS },
         );
@@ -423,14 +438,14 @@ async function handleV1Completions(
               (res.body || new ReadableStream()) as ReadableStream<Uint8Array>,
               resolvedModel,
             ),
-            req.model,
+            originalModel,
           ),
         );
       }
       return jsonResponse(
         formatOpenAIChatToOpenAICompletion(
           (await res.json()) as OpenAIResponse,
-          req.model,
+          originalModel,
         ),
       );
     }
@@ -448,7 +463,7 @@ async function handleV1Completions(
         return new Response(
           streamAnthropicToOpenAICompletion(
             (res.body || new ReadableStream()) as ReadableStream<Uint8Array>,
-            anthReq.model,
+            originalModel,
           ),
           { headers: SSE_HEADERS },
         );
@@ -456,7 +471,7 @@ async function handleV1Completions(
       return jsonResponse(
         toOpenAICompletionResponse(
           (await res.json()) as AnthropicResponse,
-          anthReq.model,
+          originalModel,
         ),
       );
     }

@@ -128,7 +128,7 @@ describe('streamAnthropicToOpenAI (Anthropic SSE → OpenAI SSE)', () => {
     expect(result).toContain('"content":"Hello"');
     expect(result).toContain('"content":" world"');
     expect(result).toContain('"finish_reason":"stop"');
-    expect(result).toContain('data: "[DONE]"');
+    expect(result).toContain('data: [DONE]');
   });
 
   it('handles tool_use streams', async () => {

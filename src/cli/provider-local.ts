@@ -1,6 +1,7 @@
 import { select, input, createSpinner, badge, t } from "./ui";
 import { getLocalApiKey } from "./config";
 import { getPreferences, savePreferences } from "./preferences";
+import { staticDefaultModel, resolveDefaultModel, saveCatalogSnapshot } from "../model-defaults";
 
 export const LOCAL_ENGINES = [
   { name: "Ollama", url: "http://localhost:11434/v1", checkUrl: "http://localhost:11434/api/version" },
@@ -57,7 +58,7 @@ export async function selectLocalEngineInteractive(): Promise<string> {
   return LOCAL_ENGINES[result.index].url;
 }
 
-export const DEFAULT_LOCAL_MODEL = "llama3";
+export const DEFAULT_LOCAL_MODEL = staticDefaultModel("local");
 
 export const KNOWN_OLLAMA_MODELS: readonly string[] = [
   "deepseek-v4.1-flash",
@@ -302,6 +303,7 @@ export async function setupLocalInteractive(): Promise<{
   const models = rawModels.length > 0 ? rawModels : (await fetchOllamaRegistryModels());
   const effectiveModels = models.length > 0 ? models : [...KNOWN_OLLAMA_MODELS];
   const groups = categorizeLocalModels(effectiveModels);
+  saveCatalogSnapshot("local", effectiveModels, groups.free);
 
   spin.stop(
     rawModels.length > 0
@@ -318,9 +320,10 @@ export async function setupLocalInteractive(): Promise<{
   );
 
   let model: string;
+  const localFallback = resolveDefaultModel("local");
   if (effectiveModels.length === 0) {
-    model = await input("Model name (e.g. llama3, qwen2.5-coder)", "llama3");
-    if (!model) model = "llama3";
+    model = await input(`Model name (e.g. ${localFallback}, qwen2.5-coder)`, localFallback);
+    if (!model) model = localFallback;
   } else {
     // Present the four categories
     const categories = [

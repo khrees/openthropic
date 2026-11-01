@@ -12,14 +12,14 @@ declare const process: TestProcess;
 
 const key = 'a'.repeat(32);
 
-describe('POST /v1/completions — legacy completions', () => {
+describe('POST /v1/completions — completions', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     delete process.env.PONTIS_UPSTREAM_URL;
     delete process.env.PONTIS_UPSTREAM_FORMAT;
   });
 
-  it('remaps GPT models to default free model under OpenCode upstream for legacy completions translation', async () => {
+  it('remaps GPT models to default free model under OpenCode upstream for completions translation', async () => {
     let capturedBody: CapturedRequestBody | null = null;
     vi.spyOn(globalThis, 'fetch').mockImplementation(
       async (_url, init?: RequestInit) => {
@@ -41,7 +41,7 @@ describe('POST /v1/completions — legacy completions', () => {
     });
 
     await worker.fetch(request);
-    expect(capturedBody!.model).toBe('mimo-v2.5-free');
+    expect(capturedBody!.model).toBe('glm-5.3-flash-free');
     vi.restoreAllMocks();
   });
 

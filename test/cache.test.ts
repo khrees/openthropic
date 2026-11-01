@@ -34,6 +34,13 @@ describe('hashSystemPrompt', () => {
   it('returns null for empty array system', () => {
     expect(hashSystemPrompt([])).toBeNull();
   });
+
+  it('spreads 200 distinct prompts across distinct digests', () => {
+    const hashes = new Set(
+      Array.from({ length: 200 }, (_, i) => hashSystemPrompt(`prompt-${i}`)),
+    );
+    expect(hashes.size).toBe(200);
+  });
 });
 
 describe('hasCacheControl', () => {

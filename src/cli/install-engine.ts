@@ -376,21 +376,34 @@ export async function installClient(
       throw new InstallError(name, `No install method defined for ${def.name}`);
     }
 
-    if (!isInstalled(name)) {
-      // For npm --prefix installs, the binary might not be on PATH yet.
-      // That's fine — the Pontis launcher adds ~/.pontis/clients/*/bin to PATH.
-      if (!def.installScript) {
-        // npm --prefix install: check if binary exists at the expected location
-        const binDir = join(homedir(), ".pontis", "clients", name, "bin");
-        const binPath = join(binDir, def.binary);
-        if (!existsSync(binPath)) {
-          // Try without --ignore-scripts
-          execSync(`npm install --prefix "${join(homedir(), ".pontis", "clients", name)}" "${def.npmPackage}"`, {
-            stdio: "pipe",
-            timeout: 120_000,
-          });
-        }
+    // Verify the install actually produced a binary — both npm's .bin dir and
+    // shell-installer destinations are checked (curl|sh can silently no-op).
+    if (!isInstalled(name) && !def.installScript && def.npmPackage) {
+      const dest = join(homedir(), ".pontis", "clients", name);
+      // npm --prefix installs binaries into node_modules/.bin, not bin/.
+      const binPath = join(dest, "node_modules", ".bin", def.binary);
+      if (!existsSync(binPath)) {
+        // Some packages need lifecycle scripts to create bin links: retry once
+        // without --ignore-scripts.
+        execSync(`npm install --prefix "${dest}" "${def.npmPackage}"`, {
+          stdio: "pipe",
+          timeout: 120_000,
+        });
       }
+      if (!isInstalled(name)) {
+        throw new InstallError(
+          name,
+          `npm install completed but ${def.binary} was not found (check ${dest}/node_modules/.bin)`,
+          `Install manually: ${def.installHint}`,
+        );
+      }
+    }
+    if (!isInstalled(name) && def.installScript) {
+      throw new InstallError(
+        name,
+        `${def.binary} was not found after running the installer (PATH or platform issue)`,
+        `Install manually and put it on PATH: ${def.installHint}`,
+      );
     }
 
     spin.stop({ type: "success", text: `${def.name} installed` });
@@ -445,6 +458,18 @@ export async function ensureClientInstalled(
       badge("error", String(e.message));
     }
     return false;
+  }
+}
+
+/** Print an InstallError (or generic error) the standard badge way. */
+export function reportInstallError(e: unknown): void {
+  if (e instanceof InstallError) {
+    if (e.message) badge("error", e.message);
+    if (e.hint) badge("muted", e.hint);
+  } else if (e instanceof Error && e.message) {
+    badge("error", e.message);
+  } else if (e) {
+    badge("error", String(e));
   }
 }
 

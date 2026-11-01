@@ -60,8 +60,8 @@ curl -fsSL https://pontis.khrees.com/install | PONTIS_VERSION=nightly bash
 ```bash
 pontis
 ```
-* **First Launch**: Guided 2-step setup. Choose your provider, paste your key (AES-256 encrypted), and pick your agent.
-* **Subsequent Launches**: Instant **1-Click Quick Launch** (press Enter to run your default stack immediately).
+* **First Launch**: Fast guided setup — pick a model from one flat list (free models first), pick your agent, and go. Zero-setup free-tier providers are inferred automatically; you only type a key if the provider needs one.
+* **Subsequent Launches**: Instant **1-Click Quick Launch** (press Enter to run your last stack immediately), or skip even that prompt with `pontis up`.
 
 ---
 
@@ -76,7 +76,36 @@ pontis hermes       # Launch Hermes Agent via Pontis
 pontis opencode     # Launch OpenCode via Pontis
 pontis pi           # Launch Pi via Pontis
 pontis server       # Run proxy server only (http://localhost:8787)
+pontis up           # Zero-prompt launch of the last used client/provider/model
 ```
+
+### ⚡ Fast-Launch Modes (few or zero prompts)
+
+```bash
+# Resume exactly your last session — proxy + client launch with no prompts.
+# Falls back to the setup wizard if nothing was ever launched.
+pontis up
+
+# One-prompt launcher equivalent: press Enter on "Launch last session?".
+pontis
+
+# Fully scripted launches — every setting from flags, no prompts at all
+# (auto-installs the client if missing unless --no-install).
+pontis claude -m glm-5.3-flash-free -p opencode
+pontis codex -m gemini-3.8-flash -p google -k <AI Studio key>
+
+# The setup wizard is model-first: one flattened list with [Free]/[Google]/
+# [Local]/[Cloudflare] tags. Typical runs ask 1–3 prompts total:
+#   1 prompt  — launch last session (returning users)
+#   2 prompts — model + client (fresh default, free tier)
+#   3 prompts — model + credentials + client (providers that need a key)
+# Add --review to bring back the final launch-confirmation prompt.
+pontis --review
+```
+
+> Saved credentials always connect silently — prompts only appear when a
+> provider genuinely has no usable key yet. Change keys later with
+> `pontis auth` / `pontis login`.
 
 ---
 
@@ -189,8 +218,11 @@ Bypass interactive menus by setting environment variables in CI/CD or automation
 
 | Variable | Description | Default |
 | :--- | :--- | :--- |
-| `PONTIS_PROVIDER` | Provider preset (`opencode`, `cloudflare`, `local`) | `opencode` |
-| `PONTIS_MODEL` | Active model identifier | Provider default |
+| `PONTIS_PROVIDER` | Provider preset (`opencode`, `cloudflare`, `google`, `local`) | `opencode` |
+| `PONTIS_MODEL` | Active model identifier | Provider dynamic default |
+| `PONTIS_DEFAULT_MODEL` | Global default fallback model across providers | Dynamic catalog pick |
+| `PONTIS_DEFAULT_MODEL_<PROVIDER>` | Provider-specific default override (e.g. `PONTIS_DEFAULT_MODEL_GOOGLE`) | — |
+| `PONTIS_VISION_MODEL` | Vision model fallback for image-bearing requests | Provider vision default |
 | `PONTIS_UPSTREAM_URL` | Custom upstream base URL | Provider default |
 | `PONTIS_UPSTREAM_FORMAT` | Upstream format (`openai`, `anthropic`, `openai-completions`) | `openai` |
 | `OPENCODE_API_KEY` | OpenCode API token | — |

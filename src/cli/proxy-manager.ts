@@ -4,7 +4,7 @@ import { existsSync, readdirSync, statSync, mkdirSync, createWriteStream } from 
 import { join } from "node:path";
 import { createSpinner, t, badge } from "./ui";
 import { DIST_PROXY, SRC_DIR, ROOT, PONTIS_DIR, PROXY_LOG } from "./config";
-import { getPort } from "../env";
+import { getPort, getHost } from "../env";
 
 export let PORT = getPort(8787);
 export let PROXY_URL = `http://localhost:${PORT}`;
@@ -21,14 +21,14 @@ export async function isPortAvailable(port: number, host = "127.0.0.1"): Promise
   });
 }
 
-/** Find the first free local port starting from `startPort`. */
+/** Find the first free local port starting from `startPort`; throws if none free. */
 export async function findAvailablePort(startPort: number, host = "127.0.0.1", maxAttempts = 50): Promise<number> {
   for (let p = startPort; p < startPort + maxAttempts; p++) {
     if (await isPortAvailable(p, host)) {
       return p;
     }
   }
-  return startPort;
+  throw new Error(`No available port found in range ${startPort}-${startPort + maxAttempts - 1}`);
 }
 
 export interface ProxyInstance {
@@ -39,17 +39,35 @@ export interface ProxyInstance {
 
 /** Tracked proxy instance for this process so SIGINT/SIGTERM can clean it up. */
 let activeProxy: ProxyInstance | null = null;
+/** Explicit PONTIS_PORT provided by the user before launch (not internal rebinds). */
+const INITIAL_EXPLICIT_PORT = process.env.PONTIS_PORT ? getPort(8787) : null;
 
-export function killActiveProxy() {
+export async function killActiveProxy(): Promise<void> {
   if (activeProxy) {
+    const { pid, port } = activeProxy;
     try {
-      process.kill(activeProxy.pid, "SIGTERM");
+      process.kill(pid, "SIGTERM");
     } catch {}
     activeProxy = null;
+
+    const bindHost = getHost("127.0.0.1");
+    // Wait for the child process to shut down and release the TCP socket.
+    for (let i = 0; i < 30; i++) {
+      if (await isPortAvailable(port, bindHost)) return;
+      if (i === 15) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {}
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
   }
 }
 
+let shutdownHooked = false;
 function onShutdown(handler: () => void) {
+  if (shutdownHooked) return;
+  shutdownHooked = true;
   const done = () => {
     handler();
     process.exit(0);
@@ -110,46 +128,34 @@ function findNativeBinary(): string | null {
 }
 
 export async function startProxy(model: string, codexMode: boolean): Promise<ProxyInstance> {
-  // Determine port: if explicit PONTIS_PORT is set, use it; otherwise find an available port starting at 8787
-  let targetPort = getPort(8787);
-  const explicitPort = process.env.PONTIS_PORT;
+  // A previous instance (e.g. recovery-loop restart) must not be orphaned.
+  if (activeProxy) await killActiveProxy();
 
-  if (!explicitPort) {
-    targetPort = await findAvailablePort(8787);
-  } else {
-    // Explicit port requested and occupied: free it gracefully, then VERIFY it
-    // actually freed — otherwise the readiness probe would accept the
-    // still-running stale proxy (old model/provider) as "ready".
-    const available = await isPortAvailable(targetPort);
-    if (!available) {
-      let killed = 0;
-      try {
-        const existing = execSync(`lsof -t -i :${targetPort} 2>/dev/null || true`)
-          .toString()
-          .trim();
-        if (existing && /^\d+(\s+\d+)*$/.test(existing)) {
-          for (const pid of existing.split(/\s+/)) {
-            try {
-              process.kill(parseInt(pid, 10), "SIGTERM");
-              killed++;
-            } catch {}
-          }
-          await new Promise((r) => setTimeout(r, 400));
-        }
-      } catch {}
-      if (killed > 0) {
-        badge("muted", `Stopped existing process on port ${targetPort} (${killed} pid${killed === 1 ? "" : "s"})`);
+  const targetPort = 8787;
+  const bindHost = getHost("127.0.0.1");
+
+  if (!(await isPortAvailable(targetPort, bindHost))) {
+    // Port 8787 is occupied: we assume it's a stale Pontis proxy and try to kill it.
+    try {
+      const pid = execSync(`lsof -ti :${targetPort}`).toString().trim();
+      if (pid) {
+        process.kill(parseInt(pid), "SIGKILL");
+        // Give the OS a moment to release the socket.
+        await new Promise((r) => setTimeout(r, 200));
       }
-      if (!(await isPortAvailable(targetPort))) {
-        badge("error", `Port ${targetPort} is still in use and could not be freed.`);
-        console.log(`  ${t.muted(`Stop it (lsof -i :${targetPort}) or set a different PONTIS_PORT.`)}`);
-        process.exit(1);
-      }
+    } catch (err) {
+      // lsof might fail if no process is found or permission denied
+      badge("error", `Port ${targetPort} is already in use by another application.`);
+      console.log(`  ${t.muted(`Please free port ${targetPort} or run with PONTIS_PORT environment variable.`)}`);
+      process.exit(1);
     }
   }
 
   PORT = targetPort;
-  PROXY_URL = `http://localhost:${targetPort}`;
+  // Show "localhost" for the loopback binding; the real host otherwise.
+  const displayHost =
+    bindHost === "127.0.0.1" || bindHost === "::1" ? "localhost" : bindHost;
+  PROXY_URL = `http://${displayHost}:${targetPort}`;
   process.env.PONTIS_PORT = String(targetPort);
 
   if (codexMode) {
@@ -196,19 +202,27 @@ export async function startProxy(model: string, codexMode: boolean): Promise<Pro
   child.stdout?.pipe(logStream);
   child.stderr?.pipe(logStream);
 
-  // Wait for ready
+  child.on("error", (err) => {
+    spin.stop({ type: "error", text: `Failed to spawn proxy: ${err.message} (check ${PROXY_LOG})` });
+    process.exit(1);
+  });
+
+  // Wait for ready — require a pontis-identifying response so we never treat
+  // some other server on the port as "proxy up". Probe the bound host.
   let attempts = 0;
   while (true) {
     attempts++;
     try {
-      const res = await fetch(PROXY_URL + "/");
-      if (res.ok) break;
+      const res = await fetch(`http://${bindHost}:${targetPort}/`);
+      if (res.ok && (await res.text()).includes("pontis-proxy")) break;
     } catch {}
     if (attempts >= 120) {
       spin.stop({
         type: "error",
         text: `Proxy failed to start on port ${targetPort} (check ${PROXY_LOG})`,
       });
+      // Prevent an orphaned child that would later grab the port.
+      try { child.kill("SIGTERM"); } catch {}
       process.exit(1);
     }
     await new Promise((r) => setTimeout(r, 100));
@@ -216,9 +230,11 @@ export async function startProxy(model: string, codexMode: boolean): Promise<Pro
 
   activeProxy = { pid: child.pid!, port: targetPort, proxyUrl: PROXY_URL };
   onShutdown(() => {
-    try {
-      process.kill(activeProxy!.pid, "SIGTERM");
-    } catch {}
+    if (activeProxy) {
+      try {
+        process.kill(activeProxy.pid, "SIGTERM");
+      } catch {}
+    }
   });
 
   spin.stop({

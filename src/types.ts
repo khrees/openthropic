@@ -193,7 +193,7 @@ export interface OpenAIResponse {
   usage?: OpenAIUsage;
 }
 
-// --- OpenAI Legacy Completion Types (for Codex, etc.) ---
+// --- OpenAI Completion Types (for Codex, etc.) ---
 
 export interface OpenAICompletionRequest {
   model: string;

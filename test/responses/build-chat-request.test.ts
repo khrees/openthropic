@@ -33,7 +33,7 @@ describe("buildChatRequest", () => {
     expect(req.tools![0].function.name).toBe("read_file");
   });
 
-  it("handles legacy tools format (with function wrapper)", () => {
+  it("handles nested tools format (with function wrapper)", () => {
     const req = buildChatRequest(
       {
         tools: [
