@@ -5,6 +5,10 @@ import { join } from "node:path";
 import { createSpinner, t, badge } from "./ui";
 import { DIST_PROXY, SRC_DIR, ROOT, PONTIS_DIR, PROXY_LOG } from "./config";
 import { getPort, getHost } from "../env";
+import { ProxyLifecycle } from "../core/lifecycle";
+import { ProxyError } from "../core/errors";
+import { HealthChecker } from "../core/health";
+import { ConfigRegistry } from "../core/config-registry";
 
 export let PORT = getPort(8787);
 export let PROXY_URL = `http://localhost:${PORT}`;
@@ -51,7 +55,6 @@ export async function killActiveProxy(): Promise<void> {
     activeProxy = null;
 
     const bindHost = getHost("127.0.0.1");
-    // Wait for the child process to shut down and release the TCP socket.
     for (let i = 0; i < 30; i++) {
       if (await isPortAvailable(port, bindHost)) return;
       if (i === 15) {
@@ -62,6 +65,7 @@ export async function killActiveProxy(): Promise<void> {
       await new Promise((r) => setTimeout(r, 50));
     }
   }
+  await ProxyLifecycle.safeKill();
 }
 
 let shutdownHooked = false;
@@ -131,23 +135,35 @@ export async function startProxy(model: string, codexMode: boolean): Promise<Pro
   // A previous instance (e.g. recovery-loop restart) must not be orphaned.
   if (activeProxy) await killActiveProxy();
 
+  // Pre-flight health check
+  const provider = ConfigRegistry.get("provider");
+  const apiKey = ConfigRegistry.get("apiKey");
+  const health = await HealthChecker.checkProvider(provider, model, apiKey);
+
+  if (health.status === "unhealthy") {
+    throw new ProxyError(
+      `Provider Health Check Failed: ${health.message}`,
+      health.error || health.message
+    );
+  }
+
   const targetPort = 8787;
   const bindHost = getHost("127.0.0.1");
 
   if (!(await isPortAvailable(targetPort, bindHost))) {
-    // Port 8787 is occupied: we assume it's a stale Pontis proxy and try to kill it.
-    try {
-      const pid = execSync(`lsof -ti :${targetPort}`).toString().trim();
-      if (pid) {
-        process.kill(parseInt(pid), "SIGKILL");
-        // Give the OS a moment to release the socket.
+    // Port 8787 is occupied: check if it's a known Pontis instance first.
+    const savedPid = ProxyLifecycle.getSavedPid();
+    if (savedPid && ProxyLifecycle.isProcessRunning(savedPid)) {
+      try {
+        process.kill(savedPid, "SIGKILL");
         await new Promise((r) => setTimeout(r, 200));
-      }
-    } catch (err) {
-      // lsof might fail if no process is found or permission denied
-      badge("error", `Port ${targetPort} is already in use by another application.`);
-      console.log(`  ${t.muted(`Please free port ${targetPort} or run with PONTIS_PORT environment variable.`)}`);
-      process.exit(1);
+      } catch {}
+    } else {
+      // Port is occupied by something NOT a known Pontis proxy.
+      throw new ProxyError(
+        `Port ${targetPort} is already in use by another application.`,
+        `Please free port ${targetPort} or run with PONTIS_PORT environment variable.`
+      );
     }
   }
 
@@ -229,12 +245,14 @@ export async function startProxy(model: string, codexMode: boolean): Promise<Pro
   }
 
   activeProxy = { pid: child.pid!, port: targetPort, proxyUrl: PROXY_URL };
+  ProxyLifecycle.savePid(child.pid!);
   onShutdown(() => {
     if (activeProxy) {
       try {
         process.kill(activeProxy.pid, "SIGTERM");
       } catch {}
     }
+    ProxyLifecycle.clearPid();
   });
 
   spin.stop({

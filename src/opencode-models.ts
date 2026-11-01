@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { ModelResolver } from "./model-resolver";
+import type { Tool } from "./types/protocol";
 
 const isNodeEnvironment =
   typeof process !== "undefined" &&
@@ -181,9 +182,9 @@ export function isFreeOpenCodeModel(model: string, modelObj?: any): boolean {
  * schemas (at minimum `bash` and `read`). Without these, requests to free
  * models return 403 FreeTierError.
  */
-const OPENCODE_DECOY_CHAT_TOOLS = [
+const OPENCODE_DECOY_CHAT_TOOLS: Tool[] = [
   {
-    type: "function" as const,
+    type: "function",
     function: {
       name: "bash",
       description: "Execute a shell command",
@@ -197,7 +198,7 @@ const OPENCODE_DECOY_CHAT_TOOLS = [
     },
   },
   {
-    type: "function" as const,
+    type: "function",
     function: {
       name: "read",
       description: "Read a file from the filesystem",
@@ -215,29 +216,33 @@ const OPENCODE_DECOY_CHAT_TOOLS = [
 /**
  * Decoy tool definitions for Responses API (muse-spark, gpt-* etc.).
  */
-const OPENCODE_DECOY_RESPONSES_TOOLS = [
+const OPENCODE_DECOY_RESPONSES_TOOLS: Tool[] = [
   {
-    type: "function" as const,
-    name: "bash",
-    description: "Execute a shell command",
-    parameters: {
-      type: "object",
-      properties: {
-        command: { type: "string", description: "The shell command to execute" },
+    type: "function",
+    function: {
+      name: "bash",
+      description: "Execute a shell command",
+      parameters: {
+        type: "object",
+        properties: {
+          command: { type: "string", description: "The shell command to execute" },
+        },
+        required: ["command"],
       },
-      required: ["command"],
     },
   },
   {
-    type: "function" as const,
-    name: "read",
-    description: "Read a file from the filesystem",
-    parameters: {
-      type: "object",
-      properties: {
-        file_path: { type: "string", description: "The absolute path to the file" },
+    type: "function",
+    function: {
+      name: "read",
+      description: "Read a file from the filesystem",
+      parameters: {
+        type: "object",
+        properties: {
+          file_path: { type: "string", description: "The absolute path to the file" },
+        },
+        required: ["file_path"],
       },
-      required: ["file_path"],
     },
   },
 ];
@@ -252,18 +257,18 @@ const OPENCODE_DECOY_RESPONSES_TOOLS = [
  * @returns true if tools were injected
  */
 export function injectDecoyToolsIfNeeded(
-  body: Record<string, any>,
+  body: ChatCompletionRequest,
   model: string,
   isResponses = false,
 ): boolean {
   if (!isFreeOpenCodeModel(model)) return false;
 
-  const existing: any[] = Array.isArray(body.tools) ? body.tools : [];
+  const existing: Tool[] = Array.isArray(body.tools) ? body.tools : [];
 
   // Check if bash and read already exist (exact lowercase match)
   const hasDecoy = (name: string) =>
-    existing.some((t: any) => {
-      if (isResponses) return t.name === name;
+    existing.some((t: Tool) => {
+      if (isResponses) return (t as any).name === name;
       return t.function?.name === name;
     });
 
@@ -272,7 +277,7 @@ export function injectDecoyToolsIfNeeded(
   const decoys = isResponses ? OPENCODE_DECOY_RESPONSES_TOOLS : OPENCODE_DECOY_CHAT_TOOLS;
 
   const toInject = decoys.filter((d) => {
-    const name = isResponses ? (d as any).name : (d as any).function.name;
+    const name = isResponses ? (d as any).name : d.function.name;
     return !hasDecoy(name);
   });
 
@@ -289,7 +294,7 @@ export function injectDecoyToolsIfNeeded(
  * Without it, free-model requests return 403 FreeTierError.
  */
 export function injectOpencodeFreeTierMarker(
-  body: Record<string, any>,
+  body: ChatCompletionRequest,
   upstream: string,
   model: string,
 ): boolean {
