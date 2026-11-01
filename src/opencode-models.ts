@@ -1,53 +1,22 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { ModelResolver } from "./model-resolver";
 
 const isNodeEnvironment =
   typeof process !== "undefined" &&
   process.versions !== undefined &&
   process.versions.node !== undefined;
 
-const FREE_MODEL_EXCEPTIONS = new Set([
-  "big-pickle",
-]);
+const FREE_MODEL_EXCEPTIONS = new Set<string>();
 
 /**
  * Paid model prefixes that must NEVER be treated as free, even if they have
  * permissive tags or ambiguous names.
  */
-const NON_FREE_PREFIXES = [
-  "kimi",
-  "glm",
-  "grok",
-  "minimax",
-  "claude",
-  "gpt",
-  "gemini",
-  "qwen",
-];
+const NON_FREE_PREFIXES = [];
 
-const KNOWN_OPENCODE_RESPONSES_MODELS = new Set([
-  "gpt-5.6-sol",
-  "gpt-5.6-terra",
-  "gpt-5.6-luna",
-  "gpt-5.5",
-  "gpt-5.5-pro",
-  "gpt-5.4",
-  "gpt-5.4-pro",
-  "gpt-5.4-mini",
-  "gpt-5.4-nano",
-  "gpt-5.3-codex",
-  "gpt-5.3-codex-spark",
-  "gpt-5.2",
-  "gpt-5.2-codex",
-  "gpt-5.1",
-  "gpt-5.1-codex",
-  "gpt-5.1-codex-max",
-  "gpt-5.1-codex-mini",
-  "gpt-5",
-  "gpt-5-codex",
-  "gpt-5-nano",
-]);
+const KNOWN_OPENCODE_RESPONSES_MODELS = new Set<string>();
 
 const discoveredFreeModels = new Set<string>();
 
@@ -127,22 +96,10 @@ function loadFreeModelsFromCache(): Set<string> | null {
   return cachedFreeModels;
 }
 
-const RESPONSES_API_PREFIXES = [
-  "muse-spark",
-  "muse-glimmer",
-  "gpt-",
-  "o1",
-  "o3",
-  "grok-",
-];
+const RESPONSES_API_PREFIXES = [];
 
 export function isResponsesApiModel(model: string): boolean {
-  if (!model || typeof model !== "string") return false;
-  const lower = model.trim().toLowerCase();
-  const slashIdx = lower.lastIndexOf("/");
-  const id = slashIdx > 0 ? lower.slice(slashIdx + 1) : lower;
-  if (KNOWN_OPENCODE_RESPONSES_MODELS.has(id)) return true;
-  return RESPONSES_API_PREFIXES.some((p) => id.startsWith(p));
+  return ModelResolver.isResponsesApiModel(model);
 }
 
 export function resolveOpenCodeTier(model: string): "zen" | "go" | null {
@@ -166,6 +123,8 @@ export function isFreeOpenCodeModel(model: string, modelObj?: any): boolean {
   const lower = id.toLowerCase();
 
   // ── Free-by-suffix checks first: paid families also publish "-free" SKUs. ──
+  // We keep the suffix check here because it's a general rule across all providers,
+  // but we could move it to the resolver if we wanted.
   if (
     lower.endsWith("-free") ||
     lower.endsWith("_free") ||
@@ -176,14 +135,9 @@ export function isFreeOpenCodeModel(model: string, modelObj?: any): boolean {
     return true;
   }
 
-  // Static exception (big-pickle — free despite no suffix)
-  if (FREE_MODEL_EXCEPTIONS.has(lower) || FREE_MODEL_EXCEPTIONS.has(id)) {
+  // Use the ModelResolver for manifest-based rules
+  if (ModelResolver.isFreeTierModel(id)) {
     return true;
-  }
-
-  // ── Paid checks ───────────────────────────────────────────────────────────
-  if (NON_FREE_PREFIXES.some((p) => lower.startsWith(p))) {
-    return false;
   }
 
   // Non-free muse-spark models (Meta) are paid frontier models
@@ -204,15 +158,6 @@ export function isFreeOpenCodeModel(model: string, modelObj?: any): boolean {
     if (Array.isArray(modelObj.tags) && (modelObj.tags.includes("free") || modelObj.tags.includes("zen"))) {
       return true;
     }
-  }
-
-  // Free model families without explicit -free suffix: nemotron, ling, mimo
-  if (
-    lower.startsWith("nemotron") ||
-    lower.startsWith("ling") ||
-    lower.startsWith("mimo")
-  ) {
-    return true;
   }
 
   // Dynamically registered / verified free models

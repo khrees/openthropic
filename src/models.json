@@ -1,0 +1,92 @@
+{
+  "providers": {
+    "opencode": {
+      "prefixes": [
+        "mimo",
+        "deepseek",
+        "big-pickle",
+        "nemotron",
+        "qwen",
+        "llama",
+        "mistral",
+        "gemma",
+        "phi",
+        "starcoder",
+        "codestral",
+        "command",
+        "minimax",
+        "north",
+        "grok",
+        "kimi",
+        "glm",
+        "hy3",
+        "laguna",
+        "muse",
+        "ox",
+        "ling",
+        "jev"
+      ],
+      "defaultModel": "deepseek-v4-flash",
+      "visionModel": "deepseek-v4-vision"
+    },
+    "google": {
+      "prefixes": [
+        "gemini-",
+        "gemma-"
+      ],
+      "defaultModel": "gemini-2.0-flash",
+      "visionModel": "gemini-2.0-flash"
+    },
+    "cloudflare": {
+      "prefixes": [
+        "@cf/"
+      ],
+      "defaultModel": "@cf/meta/llama-3.1-8b-instruct"
+    }
+  },
+  "tiers": {
+    "free": {
+      "suffixes": [
+        "-free",
+        "_free",
+        "-free-",
+        ":free",
+        "/free"
+      ],
+      "exceptions": [
+        "big-pickle"
+      ],
+      "nonFreePrefixes": [
+        "kimi",
+        "glm",
+        "grok",
+        "minimax",
+        "claude",
+        "gpt",
+        "gemini",
+        "qwen"
+      ]
+    }
+  },
+  "responsesApi": {
+    "prefixes": [
+      "muse-spark",
+      "muse-glimmer",
+      "gpt-",
+      "o1",
+      "o3",
+      "grok-"
+    ],
+    "knownModels": [
+      "gpt-5.6-sol",
+      "gpt-5.6-terra",
+      "gpt-5.6-luna",
+      "gpt-5.5",
+      "gpt-5.5-pro",
+      "gpt-5.4",
+      "gpt-5.4-pro",
+      "gpt-5.4-mini",
+      "gpt-5.4-nano"
+    ]
+  }
+}

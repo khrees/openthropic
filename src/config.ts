@@ -10,8 +10,7 @@ import {
 } from "./env";
 import { extractApiKey, validateApiKey } from "./auth";
 import { InvalidApiKeyError } from "./errors";
-import { resolveOpenCodeTier, isFreeOpenCodeModel } from "./opencode-models";
-import { resolveDefaultModel, resolveVisionModel } from "./model-defaults";
+import { ModelResolver } from "./model-resolver";
 
 export const GO_UPSTREAM = getGoUpstream("https://opencode.ai/zen/go/v1");
 export const ZEN_UPSTREAM = getZenUpstream("https://opencode.ai/zen/v1");
@@ -21,36 +20,15 @@ export const DEFAULT_UPSTREAM = GO_UPSTREAM;
 
 /** Vision-capable fallback for image-bearing requests (resolved dynamically). */
 export function getVisionModel(preferFree = false): string {
-  return resolveVisionModel(getProvider(), preferFree);
+  const provider = getProvider();
+  const vision = ModelResolver.getVisionModel(provider);
+  if (vision) return vision;
+  return resolveVisionModel(provider, preferFree);
 }
 
 const API_START_PATHS = new Set(["v1", "v2"]);
 
-const KNOWN_OPENCODE_PREFIXES = [
-  "mimo",
-  "deepseek",
-  "big-pickle",
-  "nemotron",
-  "qwen",
-  "llama",
-  "mistral",
-  "gemma",
-  "phi",
-  "starcoder",
-  "codestral",
-  "command",
-  "minimax",
-  "north",
-  "grok",
-  "kimi",
-  "glm",
-  "hy3",
-  "laguna",
-  "muse",
-  "ox",
-  "ling",
-  "jev",
-];
+const KNOWN_OPENCODE_PREFIXES = [];
 
 export type RouteConfig = {
   path: string;
@@ -61,7 +39,12 @@ export type RouteConfig = {
 export function getDefaultFreeModel(): string {
   const model = getModel();
   if (model) return model;
-  return resolveDefaultModel(getProvider());
+
+  const provider = getProvider();
+  const defaultModel = ModelResolver.getDefaultModel(provider);
+  if (defaultModel) return defaultModel;
+
+  return resolveDefaultModel(provider);
 }
 
 export function resolveModel(model: string): string {
@@ -69,14 +52,11 @@ export function resolveModel(model: string): string {
   if (!model) return defaultFreeModel;
 
   const lower = model.toLowerCase();
-  if (lower.startsWith("@cf/") || lower.startsWith("gemini-") || lower.startsWith("gemma-")) {
+
+  // Providers with explicit prefixes (Google, Cloudflare, etc.)
+  if (ModelResolver.matchesAnyProviderPrefix(lower)) {
     return model;
   }
-
-  // Known OpenCode model prefixes — pass through unchanged regardless of -free suffix.
-  // The upstream decides access based on the API key tier; we must not downgrade paid
-  // model IDs (e.g. deepseek-v4-flash) to free equivalents (deepseek-v4-flash-free).
-  if (KNOWN_OPENCODE_PREFIXES.some((p) => lower.startsWith(p))) return model;
 
   if (
     lower.includes("claude") ||
